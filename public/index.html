@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#000000">
   <!-- CSP: blockiert jede Netz-Verbindung (connect-src 'none'), fremde Quellen UND Inline-Script (kein 'unsafe-inline'
        in script-src — alle Handler laufen über Event-Delegation in app.js). Exfiltration selbst bei einem XSS-Fund unmöglich. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'">
   <title>Ausgaben-Tracker — Alien Investor</title>
   <script src="theme.js"></script>
   <link href="vendor/fonts/fonts.css" rel="stylesheet">
@@ -25,7 +25,7 @@
     <div class="app-head">
       <div class="header-glow"></div>
       <button class="lang-btn" id="lang-toggle" title="Sprache / Language">EN</button>
-      <button class="lock-btn" data-action="lock" data-i18n-title="btn.lock" title="Sperren" aria-label="Sperren"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></button>
+      <button class="lock-btn" data-action="lockNow" data-i18n-title="btn.lock" title="Sperren" aria-label="Sperren"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></button>
       <button class="help-btn" data-action="openHelp" data-i18n-title="help.btn" title="Handbuch" aria-label="Hilfe / Handbuch">?</button>
       <div class="logo" data-i18n="app.title">Ausgaben-Tracker</div>
       <div class="tagline" data-i18n="header.subtitle">Alien Investor · Persönliche Finanzen</div>
@@ -60,6 +60,8 @@
           <div class="auth-err" id="unlock-err"></div>
           <button type="button" class="btn block" id="unlock-btn" data-i18n="auth.unlockBtn" data-action="unlock">Entsperren</button>
         </form>
+        <button type="button" id="bio-btn" class="btn ghost block hidden" style="margin-top:10px" data-action="doBio"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8.5a6 6 0 0 1 10 0"/><path d="M5.5 12a7.5 7.5 0 0 1 13 0"/><path d="M8.5 12a4 4 0 0 1 7 0v2a5 5 0 0 1-2 4"/><path d="M12 11.5v3a6 6 0 0 0 3 5"/><path d="M9 16.5a8 8 0 0 0 1.5 3"/></svg> <span data-i18n="lock.bio">Mit Fingerabdruck entsperren</span></button>
+        <p id="bio-msg" class="muted hidden" style="margin-top:12px"></p>
         <button class="btn ghost sm auth-link" data-i18n="auth.restore" data-action="restore">Aus Backup wiederherstellen (.vault)</button>
       </div>
     </div>
@@ -79,6 +81,7 @@
 
       <!-- TAB: ÜBERSICHT -->
       <div id="tab-dashboard" class="tab-content visible">
+        <div id="bio-alert-dash" class="warn hidden" style="margin-bottom:14px"><span data-i18n="bio.alert"></span><br><button class="btn ghost sm" style="margin-top:8px" data-action="bioAlertOk" data-i18n="bio.alertOk">Gelesen</button></div>
         <div class="month-nav">
           <button class="month-nav-btn" id="btn-prev-month" data-action="prevMonth" aria-label="Vormonat">&#8592;</button>
           <div class="month-label" id="month-label"></div>
@@ -169,6 +172,7 @@
         </div>
         <div class="card">
           <h2 data-i18n="export.backupTitle">Backup</h2>
+          <div id="backup-fresh" class="warn hidden" style="margin-bottom:12px" data-i18n="bk.fresh"></div>
           <div class="backup-actions">
             <button class="btn" data-i18n="export.backupExport" data-action="exportBackup">Verschlüsseltes Backup exportieren (.vault)</button>
             <button class="btn ghost" data-i18n="export.backupRestore" data-action="restore">Backup wiederherstellen (.vault)</button>
@@ -194,7 +198,25 @@
             <div id="cm-set-autolock" class="combo-menu hidden"></div>
           </div>
           <p class="muted" style="margin-top:8px" data-i18n="set.autolockNote">Gilt auch, wenn die App länger im Hintergrund war. Beim Sperren werden alle entschlüsselten Daten aus der Anzeige entfernt.</p>
-          <button class="btn" style="margin-top:12px" data-action="lock"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> <span data-i18n="set.lockNow">Jetzt sperren</span></button>
+          <button class="btn" style="margin-top:12px" data-action="lockNow"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> <span data-i18n="set.lockNow">Jetzt sperren</span></button>
+        </div>
+
+        <div class="card hidden" id="bio-card">
+          <h2 data-i18n="set.bioTitle">Fingerabdruck-Entsperren (Android)</h2>
+          <div id="bio-alert" class="warn hidden" style="margin-bottom:12px"></div>
+          <div id="bio-off">
+            <p class="muted" data-i18n-html="set.bioOffIntro"></p>
+            <label class="chk" style="margin-top:12px"><input type="checkbox" id="bio-keep"> <span data-i18n="set.bioKeep">Auch nach einem Neustart des Handys mit Fingerabdruck entsperren (ab Werk aus)</span></label>
+            <p class="muted" style="margin-top:6px" data-i18n="set.bioKeepNote"></p>
+            <label for="bio-pass" data-i18n="set.bioPass">Master-Passwort zur Bestätigung</label>
+            <input type="password" id="bio-pass" autocomplete="off" autocapitalize="none" spellcheck="false" data-enter="bioEnable">
+            <div id="bio-err" class="warn hidden" style="margin-top:10px"></div>
+            <button class="btn" id="bio-btn-on" style="margin-top:12px" data-action="bioEnable" data-i18n="set.bioEnable">Fingerabdruck aktivieren</button>
+          </div>
+          <div id="bio-on" class="hidden">
+            <p class="muted"><span id="bio-on-text" data-i18n="set.bioOnText"></span><span id="bio-on-text-keep" class="hidden" data-i18n="set.bioOnTextKeep"></span></p>
+            <button class="btn danger sm" style="margin-top:10px" data-action="bioDisable" data-i18n="set.bioDisable">Fingerabdruck deaktivieren</button>
+          </div>
         </div>
 
         <div class="card">
@@ -445,6 +467,7 @@
 
   <script src="icons.js"></script>
   <script src="i18n.js"></script>
+  <script src="vendor/hash-wasm/argon2.umd.min.js"></script>
   <script src="crypto.js"></script>
   <script src="local-api.js"></script>
   <script src="app.js"></script>

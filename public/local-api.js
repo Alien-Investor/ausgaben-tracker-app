@@ -8,7 +8,7 @@
   'use strict';
   const C = window.AusgabenCrypto;
   const LS_KEY = 'ai-ausgaben-vault';
-  const MAGIC = 'AIAX1'; // Alien Investor Ausgaben, Format v1
+  // Dateiformat: AIAX2 seit v2.0 (Argon2id + Datenschlüssel, crypto.js), AIAX1 bis v1.13 (PBKDF2, nur noch gelesen und beim Öffnen umgestellt)
 
   // Standard-Kategorien in der Sprache, die beim Einrichten aktiv ist (Bestandsdaten bleiben unverändert).
   // Die Auffang-Kategorie (letzter Eintrag) nimmt Einträge gelöschter Kategorien auf.
@@ -58,10 +58,13 @@
   const AUTOLOCK_CHOICES = [0, 1, 5, 15, 30];
   const SETTINGS_DEFAULT = { autolock: 5 };
 
-  // In-memory Sitzungs-State (nie persistiert außer als verschlüsselter Blob)
-  let KEY = null, SALT = null, VAULT = null;
+  // In-memory Sitzungs-State (nie persistiert außer als verschlüsselter Blob). Seit v2.0 (AIAX2): DEK = Datenschlüssel (nicht extrahierbar),
+  // KDF = {m,t,p,salt} der Datei, WRAP = {iv,ct} des Passwort-Slots. DEK, KDF und WRAP gehören zu EINER Schlüsselgeneration und werden nur
+  // gemeinsam in EINEM synchronen Schritt getauscht (erst lokal ableiten und verpacken, dann zuweisen). KDF und WRAP sind unveränderlich:
+  // eine neue Generation ist immer ein NEUES Objekt — persist() vergleicht Objektreferenzen (Tresor-Invariante, NICHT rückbauen).
+  let DEK = null, KDF = null, WRAP = null, VAULT = null;
   // Sperr-Generation (Audit run-2 F2): lock() zählt hoch. unlock/setup/restoreVault merken sie VOR der Schlüsselableitung und übernehmen
-  // danach nur, wenn sie gleich geblieben ist — eine Sperre während PBKDF2 (oder ein zweites Enter) wurde sonst Sekunden später überschrieben.
+  // danach nur, wenn sie gleich geblieben ist — eine Sperre während der Ableitung (oder ein zweites Enter) wurde sonst Sekunden später überschrieben.
   let GEN = 0;
   // Fortgesetzte Fixkosten dieser Sitzung: ID des alten, pausierten Postens → ID der Fortsetzung (Release-Audit R3 M1). Nur im Arbeitsspeicher.
   const RESUMED = new Map();
@@ -121,30 +124,116 @@
   // ── Persistenz ────────────────────────────────────────────────────────────
   // Fehlermeldungen sind i18n-Schlüssel (err.*) — app.js übersetzt sie über tErr().
   // Schlüsselgeneration VOR dem await pinnen und danach prüfen: ein lock()/Restore während des
-  // Verschlüsselns darf nie einen Blob mit leerem Salt schreiben (Audit run-1 #12, latent).
-  // Hat ein Passwortwechsel KEY/SALT währenddessen getauscht (VAULT gleich), mit dem neuen Paar neu speichern.
+  // Verschlüsselns darf nie einen Blob mit fremdem Kopf schreiben (Audit run-1 #12, latent).
+  // Hat ein Passwortwechsel DEK/KDF/WRAP währenddessen getauscht (VAULT gleich), mit der neuen Generation neu speichern.
+  // Einziger Schreibpfad: persist() schreibt ausschließlich AIAX2 — kein Weg erzeugt noch das Alt-Format (seit v2.0).
   async function persist() {
-    const key = KEY, vault = VAULT, salt = SALT;
-    if (!key || !vault || !salt) throw new Error('err.locked');
-    const blob = await C.encryptObj(vault, key);
-    if (!KEY || VAULT !== vault) throw new Error('err.locked');
-    if (KEY !== key || SALT !== salt) return persist();
-    blob.magic = MAGIC; blob.kdf = 'PBKDF2-SHA256'; blob.iter = C.ITER; blob.salt = C.bufToB64(salt);
-    localStorage.setItem(LS_KEY, JSON.stringify(blob));
+    const dek = DEK, kdf = KDF, wrap = WRAP, vault = VAULT;
+    if (!dek || !kdf || !wrap || !vault) throw new Error('err.locked');
+    const body = await C.encryptBody(vault, dek, kdf);
+    if (!DEK || VAULT !== vault) throw new Error('err.locked');
+    if (DEK !== dek || KDF !== kdf || WRAP !== wrap) return persist();
+    localStorage.setItem(LS_KEY, C.serializeFile(kdf, wrap, body));
   }
 
   function hasVault() { return !!localStorage.getItem(LS_KEY); }
-  function isUnlocked() { return !!(KEY && VAULT); }
+  // Liegt noch ein Tresor im Alt-Format (AIAX1) im Speicher? Nur für die Knopfbeschriftung „Verschlüsselung wird umgestellt…“.
+  function isLegacy() { try { const f = C.parseFile(localStorage.getItem(LS_KEY) || ''); return !!f.legacy; } catch (_) { return false; } }
+  function isUnlocked() { return !!(DEK && VAULT); }
+
+  // ── Fehlerzuordnung beim Öffnen (Muster Sachwert-Tresor Audit run-4 / v3.12) ──
+  // Nur ein gescheitertes AES-GCM-AUSPACKEN des Datenschlüssels (bzw. im Alt-Format das Entschlüsseln) heißt „falsches Passwort“ —
+  // nur das zählt in der Fehlversuchs-Bremse (app.js). Scheitert der Inhalt NACH gelungenem Auspacken (GCM-Tag, JSON, Form), ist die Datei
+  // beschädigt oder verändert (err.fileBody). Argon2 ohne Speicher (RangeError/RuntimeError) → err.kdfFailed, fehlendes oder falsch
+  // rechnendes hash-wasm → err.noArgon2, Grenzen → err.fileBounds, neueres Format → err.newerVault. Keiner davon ist ein Fehlversuch.
+  const FILE_ERR = { format: 'err.badBackup', newer: 'err.newerVault', kdfbounds: 'err.fileBounds', toolarge: 'err.fileLarge', noargon2: 'err.noArgon2' };
+  const fileErr = e => new Error(FILE_ERR[e && e.message] || 'err.badBackup');
+  const kdfErr = e => new Error(e && FILE_ERR[e.message] && e.message !== 'format' ? FILE_ERR[e.message] : 'err.kdfFailed');
+  const isWrongPass = e => !!e && e.name === 'OperationError';
+  const newKdf = () => ({ m: C.KDF_DEFAULT.m, t: C.KDF_DEFAULT.t, p: C.KDF_DEFAULT.p, salt: C.rand(16) });
+  async function needArgon() { if (!(await C.argonCheck())) throw new Error('err.noArgon2'); }
+  async function kekFor(password, kdf) { try { return await C.deriveKek(C.passBytes(password), kdf); } catch (e) { throw kdfErr(e); } }
+  // Inhalt nach gelungenem Entschlüsseln: ein Objekt; die Listen, falls vorhanden, als Listen — sonst „Inhalt beschädigt“ (Tresor a-H1).
+  function checkContent(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('err.fileBody');
+    if (['expenses', 'fixedCosts', 'liabilities', 'categories'].some(k => v[k] !== undefined && !Array.isArray(v[k]))) throw new Error('err.fileBody');
+    return v;
+  }
+
+  // Tresor-Text öffnen (lokaler Speicher wie Backup-Datei). Struktur + Grenzen VOR jeder Ableitung (parseFile).
+  // AIAX2 → {legacy:false, vault, dek, kdf, wrap, dekX}; AIAX1 → {legacy:true, vault}. wantX: zusätzlich ein EXTRAHIERBARER DEK-Handle,
+  // nur zum Neu-Bewaffnen des Fingerabdruck-Slots nach einem Neustart (app.js lässt ihn danach fallen).
+  async function openText(raw, password, wantX) {
+    let f; try { f = C.parseFile(raw); } catch (e) { throw fileErr(e); }
+    if (f.legacy) {
+      // Lesepfad Alt-Format — nie entfernen: alte .vault-Backups und nicht umgestellte Tresore hängen daran.
+      const key = await C.deriveKey(password, f.salt);
+      let txt; try { txt = await C.decryptLegacy(f, key); } catch (e) { throw new Error(isWrongPass(e) ? 'err.wrongPass' : 'err.badBackup'); }
+      let v; try { v = JSON.parse(txt); } catch (_) { throw new Error('err.fileBody'); }   // entschlüsselt, aber kein JSON: Passwort richtig, Inhalt beschädigt
+      return { legacy: true, vault: checkContent(v) };
+    }
+    const kek = await kekFor(password, f.kdf);
+    let dek; try { dek = await C.unwrapDek(f.wrap, kek, f.kdf, false); } catch (e) { throw isWrongPass(e) ? new Error('err.wrongPass') : kdfErr(e); }   // Sitzungsschlüssel nicht extrahierbar
+    const dekX = wantX ? await C.unwrapDek(f.wrap, kek, f.kdf, true) : null;
+    // Der Schlüssel ist ausgepackt = Passwort richtig. Scheitert jetzt der Inhalt, ist die Datei verändert oder beschädigt — kein Fehlversuch.
+    let v; try { v = await C.decryptBody(f.body, dek, f.kdf); } catch (_) { throw new Error('err.fileBody'); }
+    return { legacy: false, vault: checkContent(v), dek, kdf: f.kdf, wrap: f.wrap, dekX };
+  }
+
+  // Neue Schlüsselgeneration für einen Inhalt bauen (Einrichten, Umstellung, Wiederherstellen eines Alt-Backups): frischer DEK unter dem KEK,
+  // Datei serialisieren und aus dem SERIALISIERTEN Text zurücklesen (parseFile → Auspacken → Entschlüsseln → Vergleich) — erst dann gilt sie.
+  async function buildFile(vault, kek, kdf) {
+    const dekX = await C.newDek();
+    const wrap = await C.wrapDek(dekX, kek, kdf);
+    const dek = await C.unwrapDek(wrap, kek, kdf, false);
+    const text = C.serializeFile(kdf, wrap, await C.encryptBody(vault, dek, kdf));
+    const f = C.parseFile(text);
+    const back = await C.decryptBody(f.body, await C.unwrapDek(f.wrap, kek, f.kdf, false), f.kdf);
+    if (JSON.stringify(back) !== JSON.stringify(vault)) throw new Error('readback');
+    return { text, dek, kdf, wrap };
+  }
+
+  // Umstellung AIAX1 → AIAX2 (v2.0, Muster Sachwert-Tresor migrateToV2 + Audit run-4 #1). Der alte Blob ist der einzige lesbare Ciphertext:
+  // erst komplett bauen und zurücklesen, dann schreiben. Sicherungskopie des Alt-Blobs unter PRE_KEY nur, wenn Platz ist (Zugabe, nie
+  // Vorbedingung — der Read-back ist die eigentliche Sicherung); blockiert sie den etwas größeren neuen Blob, fliegt sie raus und es wird
+  // einmal nachgeschrieben. Jeder Fehler lässt den Alt-Blob unverändert stehen. PRE_KEY wird beim nächsten AIAX2-Entsperren, beim
+  // Passwortwechsel, Einrichten und Wiederherstellen gelöscht und nie exportiert.
+  const PRE_KEY = 'ai-ausgaben-vault-pre2';
+  function dropPre() { try { localStorage.removeItem(PRE_KEY); } catch (_) {} }
+  // Hinweis „frisches Backup empfohlen“ (Tresor needsFreshBackup): nach der Umstellung oder dem Wiederherstellen eines Alt-Backups liegen nur
+  // Backups im alten Format vor. Eigener Marker außerhalb des Tresors (kein neues Tresorfeld, wandert nicht ins Backup), nichts Geheimes darin.
+  const FRESH_KEY = 'ai-ausgaben-fresh-backup';
+  function setFresh(on) { try { if (on) localStorage.setItem(FRESH_KEY, '1'); else localStorage.removeItem(FRESH_KEY); } catch (_) {} }
+  function needsFreshBackup() { try { return localStorage.getItem(FRESH_KEY) === '1'; } catch (_) { return false; } }
+  async function migrate(raw, vault, password, g) {
+    const kdf = newKdf();
+    const kek = await kekFor(password, kdf);
+    let n;
+    try { n = await buildFile(vault, kek, kdf); } catch (e) { throw new Error('err.migrateFailed'); }
+    if (g !== GEN) throw new Error('err.locked');                                       // zwischendurch gesperrt: nichts schreiben
+    if (localStorage.getItem(LS_KEY) !== raw) throw new Error('err.migrateFailed');      // Speicher hat sich unter uns geändert
+    try { localStorage.setItem(PRE_KEY, raw); } catch (_) { dropPre(); }
+    try { localStorage.setItem(LS_KEY, n.text); }
+    catch (_) {
+      dropPre();
+      try { localStorage.setItem(LS_KEY, n.text); } catch (e2) { throw new Error('err.migrateFailed'); }   // zweiter Fehlschlag: Alt-Blob steht unverändert
+    }
+    return n;
+  }
 
   async function setup(password) {
     if (!password || password.length < 8) throw new Error('err.shortPass');
+    await needArgon();
     const g = GEN;
-    const s = crypto.getRandomValues(new Uint8Array(16));
-    const k = await C.deriveKey(password, s);
+    const kdf = newKdf();
+    const kek = await kekFor(password, kdf);
+    const wrap = await C.wrapDek(await C.newDek(), kek, kdf);
+    const dek = await C.unwrapDek(wrap, kek, kdf, false);                                // Sitzungsschlüssel nicht extrahierbar
     if (g !== GEN) throw new Error('err.locked');
-    SALT = s; KEY = k;
-    VAULT = emptyVault(currentLang());
-    await persist();
+    const v = emptyVault(currentLang());
+    DEK = dek; KDF = kdf; WRAP = wrap; VAULT = v;                                        // gemeinsam tauschen (siehe persist)
+    try { await persist(); } catch (e) { if (VAULT === v) DEK = KDF = WRAP = VAULT = null; throw e; }   // nichts gespeichert: keine halbe Sitzung
+    dropPre(); setFresh(false);
   }
 
   // Import-Härtung: Vault-Inhalt nach dem Entschlüsseln schema-validieren. Jedes
@@ -224,92 +313,138 @@
     return out;
   }
 
-  // Blob-Struktur prüfen, ohne ihn zu übernehmen (Backup-Datei oder localStorage-Inhalt)
-  function parseBlob(raw) {
-    let blob;
-    try { blob = JSON.parse(raw); } catch (e) { throw new Error('err.badBackup'); }
-    if (!blob || typeof blob !== 'object') throw new Error('err.badBackup');
-    // Vorwärts-Weiche (Audit run-2 F9, vor dem Formatwechsel mit Argon2id): eine Datei aus einem neueren Format (höhere AIAX-Nummer oder
-    // andere Schlüsselableitung) als „neuere Version“ melden statt als „falsches Passwort“/„keine Backup-Datei“. iter/kdf aus der Datei
-    // werden dabei nur verglichen, NIE verwendet (sonst bestimmte eine fremde Datei die Ableitungskosten).
-    const m = typeof blob.magic === 'string' && /^AIAX(\d{1,4})$/.exec(blob.magic);
-    if (m && Number(m[1]) > 1) throw new Error('err.newerVault');
-    if (blob.magic !== MAGIC) throw new Error('err.badBackup');
-    if ((blob.kdf !== undefined && blob.kdf !== 'PBKDF2-SHA256') || (blob.iter !== undefined && blob.iter !== C.ITER)) throw new Error('err.newerVault');
-    if (['iv', 'ct', 'salt'].some(k => typeof blob[k] !== 'string' || !blob[k])) throw new Error('err.badBackup');
-    let salt, iv;
-    try { salt = new Uint8Array(C.b64ToBuf(blob.salt)); iv = new Uint8Array(C.b64ToBuf(blob.iv)); } catch (e) { throw new Error('err.corrupt'); }
-    if (salt.length < 16 || iv.length !== 12) throw new Error('err.corrupt');   // die App schreibt immer 16 Byte Salt und 12 Byte IV (F10)
-    return { blob, salt };
-  }
-
-  // Blob mit Passwort öffnen: liefert {key, salt, vault} oder wirft err.wrongPass / err.corrupt / err.badBackup
-  async function openBlob(raw, password) {
-    const { blob, salt } = parseBlob(raw);
-    const key = await C.deriveKey(password, salt);
-    let v;
-    try {
-      v = await C.decryptBlob(blob, key);
-    } catch (e) {
-      throw new Error('err.wrongPass'); // GCM-Auth schlägt bei falschem Schlüssel fehl
-    }
-    return { key, salt, vault: sanitizeVault(v) };
-  }
-
-  async function unlock(password) {
+  // ── Entsperren, Sperren, Passwortwechsel ─────────────────────────────────────
+  // unlock(password, wantX): AIAX2 öffnen, oder AIAX1 öffnen und sofort umstellen (frischer Salt, Argon2id, Read-back) — beides nur mit
+  // funktionierendem Argon2 (ohne wird auch ein Alt-Tresor nicht angefasst). Liefert {migrated, dekX}: dekX nur auf Wunsch (Neu-Bewaffnen nach
+  // Neustart), migrated = gerade umgestellt (app.js meldet es und empfiehlt ein frisches Backup).
+  async function unlock(password, wantX) {
     const raw = localStorage.getItem(LS_KEY);
     if (!raw) throw new Error('err.noVault');
+    await needArgon();
     const g = GEN;
-    const o = await openBlob(raw, password);
-    if (g !== GEN) throw new Error('err.locked');   // währenddessen gesperrt: die Sperre gewinnt (F2)
-    KEY = o.key; SALT = o.salt; VAULT = o.vault;
+    const o = await openText(raw, password, !!wantX);
+    if (g !== GEN || VAULT) throw new Error('err.locked');   // währenddessen gesperrt (die Sperre gewinnt, F2) oder schon anders entsperrt
+    const vault = sanitizeVault(o.vault);
+    if (o.legacy) {
+      const n = await migrate(raw, vault, password, g);
+      if (g !== GEN) throw new Error('err.locked');  // nach dem Schreiben gesperrt: Datei ist umgestellt, die Sitzung bleibt zu
+      DEK = n.dek; KDF = n.kdf; WRAP = n.wrap; VAULT = vault; setFresh(true);
+      return { migrated: true, dekX: null };
+    }
+    DEK = o.dek; KDF = o.kdf; WRAP = o.wrap; VAULT = vault;
+    dropPre();                                       // AIAX2 lässt sich öffnen: die Sicherungskopie des Alt-Blobs wird nicht mehr gebraucht
+    return { migrated: false, dekX: o.dekX };
   }
 
-  function lock() { GEN++; KEY = null; VAULT = null; SALT = null; RESUMED.clear(); }
+  function lock() { GEN++; DEK = null; KDF = null; WRAP = null; VAULT = null; RESUMED.clear(); }
 
   async function changePassword(oldPw, newPw) {
     if (!isUnlocked()) throw new Error('err.locked');
-    // Altes Passwort gegen den gespeicherten Blob verifizieren
-    const raw = localStorage.getItem(LS_KEY);
-    const { blob, salt } = parseBlob(raw);
-    const k = await C.deriveKey(oldPw, salt);
-    try { await C.decryptBlob(blob, k); } catch (e) { throw new Error('err.wrongCurrentPass'); }
+    await needArgon();
+    // 1) aktuelles Passwort gegen den Slot der laufenden Sitzung prüfen (echtes Auspacken, kein Vergleich)
+    const vault = VAULT, old = { DEK, KDF, WRAP };
+    try { const k = await C.deriveKek(C.passBytes(oldPw), old.KDF); await C.unwrapDek(old.WRAP, k, old.KDF, false); }
+    catch (e) { throw isWrongPass(e) ? new Error('err.wrongCurrentPass') : kdfErr(e); }
     if (!newPw || newPw.length < 8) throw new Error('err.shortPass');
-    // Neuen Schlüssel erst LOKAL ableiten, dann SALT/KEY in einem synchronen Schritt tauschen: ein persist()
-    // während PBKDF2 schriebe sonst alten KEY + neuen SALT — ein Blob, den kein Passwort mehr öffnet
-    // (Rück-Querfund aus dem Sachwert-Tresor-Review v2.9.1).
-    const vault = VAULT, oldSalt = SALT, oldKey = KEY;
-    const s = crypto.getRandomValues(new Uint8Array(16));
-    const nk = await C.deriveKey(newPw, s);
-    if (!KEY || VAULT !== vault) throw new Error('err.locked');   // währenddessen gesperrt: neuen Schlüssel nicht in den RAM holen
-    SALT = s; KEY = nk;
+    // 2) Datenschlüssel-Rotation unter dem neuen Passwort (frischer Salt, frischer DEK). Alles erst LOKAL bauen, dann DEK/KDF/WRAP in einem
+    //    synchronen Schritt tauschen: ein persist() während Argon2 schriebe sonst einen gemischten Stand (Rück-Querfund Tresor v2.9.1).
+    //    Parameter der Datei nur übernehmen, wenn sie mindestens dem Standard entsprechen — ein Backup mit m=8192/t=1 trüge sonst schwache
+    //    Parameter in jedes neue Passwort weiter (Tresor Audit run-4, Hinweis 3).
+    const strong = old.KDF.m >= C.KDF_DEFAULT.m && old.KDF.t >= C.KDF_DEFAULT.t;
+    const kdf = strong ? { m: old.KDF.m, t: old.KDF.t, p: old.KDF.p, salt: C.rand(16) } : newKdf();
+    const kek = await kekFor(newPw, kdf);
+    const wrap = await C.wrapDek(await C.newDek(), kek, kdf);
+    const dek = await C.unwrapDek(wrap, kek, kdf, false);
+    if (!DEK || VAULT !== vault) throw new Error('err.locked');   // währenddessen gesperrt: neuen Schlüssel nicht in den RAM holen
+    DEK = dek; KDF = kdf; WRAP = wrap;
     try { await persist(); }
     catch (e) {
       // Speicher hält weiter den Blob mit dem alten Passwort — RAM passend zurück (beim Sperren ist er ohnehin leer)
-      if (e.message !== 'err.locked') { SALT = oldSalt; KEY = oldKey; }
+      if (e.message !== 'err.locked') { DEK = old.DEK; KDF = old.KDF; WRAP = old.WRAP; }
       throw e;
     }
+    dropPre();                                       // Sicherungskopie trüge noch das alte Passwort
   }
+
+  // ── Fingerabdruck-Slot (v2.0, Port Sachwert-Tresor v3.0–v3.12; Oberfläche und Plugin-Aufrufe in app.js) ──
+  // Kopf der Datei der laufenden Sitzung: {kdf, wrap} — nichts Geheimes (steht so in der Datei), gebraucht zum Binden des Slots.
+  function session() { return (DEK && VAULT) ? { kdf: KDF, wrap: WRAP } : null; }
+  // Kopf der GESPEICHERTEN Datei (Sperrbildschirm, vor dem Fingerabdruck-Dialog): {kdf, wrap} oder Fehler (err.*).
+  function fileHead() {
+    const raw = localStorage.getItem(LS_KEY);
+    if (!raw) throw new Error('err.noVault');
+    let f; try { f = C.parseFile(raw); } catch (e) { throw fileErr(e); }
+    if (f.legacy) throw new Error('err.badBackup');   // ein Slot entsteht nur in einer AIAX2-Sitzung — praktisch unerreichbar
+    return { kdf: f.kdf, wrap: f.wrap };
+  }
+  // Aktivieren braucht das Passwort: liefert den EINZIGEN extrahierbaren DEK-Handle (nur zum Verpacken unter dem Fingerabdruck-Schlüssel, danach
+  // fallen lassen) samt Kopf der Sitzung. Der Sitzungs-DEK bleibt nicht extrahierbar. err.wrongCurrentPass / err.kdfFailed / err.locked.
+  async function bioMaterial(password) {
+    if (!isUnlocked()) throw new Error('err.locked');
+    await needArgon();
+    const vault = VAULT, kdf = KDF, wrap = WRAP;
+    let dekX;
+    try { const kek = await C.deriveKek(C.passBytes(password), kdf); dekX = await C.unwrapDek(wrap, kek, kdf, true); }
+    catch (e) { throw isWrongPass(e) ? new Error('err.wrongCurrentPass') : kdfErr(e); }
+    if (VAULT !== vault || KDF !== kdf || WRAP !== wrap) throw new Error('err.locked');   // gesperrt oder Passwort gewechselt
+    return { dekX, kdf, wrap };
+  }
+  // Entsperren mit dem Fingerabdruck: secret = 32 Byte aus dem Keystore (app.js nullt sie danach), blob = geparster Slot (parseBioBlob).
+  // Gleicher Abschluss wie das Passwort (GEN, Sanitizer). Wirft 'bio.wrapMismatch' (Slot gehört nicht zu dieser Datei — Blob bleibt),
+  // 'bio.invalid' (Slot packt nicht aus — app.js verwirft ihn), err.fileBody (Inhalt nach gelungenem Auspacken kaputt — Slot bleibt),
+  // err.newerVault, err.locked. Die Fehlversuchs-Bremse zählt hier nichts (Android hat einen eigenen Biometrie-Lockout).
+  async function unlockBio(blob, secret, g0) {
+    const raw = localStorage.getItem(LS_KEY);
+    if (!raw) throw new Error('err.noVault');
+    const g = typeof g0 === 'number' ? g0 : GEN;
+    let f; try { f = C.parseFile(raw); } catch (e) { throw fileErr(e); }
+    if (f.legacy) throw new Error('err.badBackup');
+    if (!C.bioWrapOk(blob, f.wrap, f.kdf)) throw new Error('bio.wrapMismatch');   // fremder/veränderter Passwort-Slot (ct, iv oder Kopf): nie übernehmen
+    let dek;
+    try { const key = await C.bioKey(secret); dek = await C.unwrapDek(blob, key, f.kdf, false, 'bio'); }
+    catch (_) { throw new Error('bio.invalid'); }
+    let v; try { v = await C.decryptBody(f.body, dek, f.kdf); } catch (_) { throw new Error('err.fileBody'); }   // Slot hat ausgepackt: Datei verändert, Slot bleibt
+    const vault = sanitizeVault(checkContent(v));
+    if (g !== GEN || VAULT) throw new Error('err.locked');   // zwischendurch gesperrt oder anders entsperrt
+    DEK = dek; KDF = f.kdf; WRAP = f.wrap; VAULT = vault;
+    dropPre();
+  }
+  // Sperr-Generation für app.js (ein Fingerabdruck-Vorgang merkt sie VOR dem Dialog: eine Sperre währenddessen gewinnt)
+  function gen() { return GEN; }
 
   // ── Backup / Restore (.vault-Datei = der verschlüsselte Blob selbst) ────────
   function exportVaultRaw() { return localStorage.getItem(LS_KEY) || ''; }
+  function backupDone() { setFresh(false); }
 
-  // Strukturprüfung einer Backup-Datei (vor der Passwortabfrage): wirft err.badBackup / err.corrupt
-  function checkBackup(content) { parseBlob(String(content)); return true; }
+  // Strukturprüfung einer Backup-Datei (vor der Passwortabfrage, ohne Ableitung): wirft err.badBackup / err.newerVault / err.fileBounds / err.fileLarge
+  function checkBackup(content) { try { C.parseFile(String(content)); } catch (e) { throw fileErr(e); } return true; }
 
   // Backup übernehmen — ERST mit dem Backup-Passwort entschlüsseln und prüfen, DANN den gespeicherten
   // Blob ersetzen (Audit run-1 #1: vorher wurde die einzige Kopie überschrieben, bevor feststand, ob die
   // Datei überhaupt zu öffnen ist). Danach ist der Tresor mit dem Backup-Inhalt entsperrt.
   // stillWanted (Audit run-2 F2): der Aufrufer sagt nach der Schlüsselableitung, ob die Wiederherstellung noch gewollt ist (Abbrechen während
-  // PBKDF2 ersetzte die Daten vorher trotzdem). Erst prüfen, dann schreiben — eine Sperre währenddessen lässt den alten Tresor stehen.
+  // der Ableitung ersetzte die Daten vorher trotzdem). Erst prüfen, dann schreiben — eine Sperre währenddessen lässt den alten Tresor stehen.
+  // Seit v2.0: ein AIAX2-Backup wird wörtlich übernommen; ein Alt-Backup (AIAX1) wird mit demselben Passwort sofort ins neue Format gebracht
+  // (frischer Salt, Argon2id, Read-back) — gespeichert wird nie wieder AIAX1. Liefert {legacy}.
   async function restoreVault(content, password, stillWanted) {
     const raw = String(content);
+    await needArgon();
     const g = GEN;
-    const o = await openBlob(raw, password);
+    const o = await openText(raw, password, false);
+    if (g !== GEN) throw new Error('err.locked');
+    const vault = sanitizeVault(o.vault);
+    let n;
+    if (o.legacy) {
+      const kdf = newKdf();
+      const kek = await kekFor(password, kdf);
+      try { n = await buildFile(vault, kek, kdf); } catch (e) { throw new Error('err.migrateFailed'); }
+    } else n = { text: raw, dek: o.dek, kdf: o.kdf, wrap: o.wrap };
     if (g !== GEN) throw new Error('err.locked');
     if (typeof stillWanted === 'function' && !stillWanted()) throw new Error('err.cancelled');
-    localStorage.setItem(LS_KEY, raw);
-    KEY = o.key; SALT = o.salt; VAULT = o.vault; RESUMED.clear();
+    localStorage.setItem(LS_KEY, n.text);
+    DEK = n.dek; KDF = n.kdf; WRAP = n.wrap; VAULT = vault; RESUMED.clear();
+    dropPre(); setFresh(o.legacy);
+    return { legacy: o.legacy };
   }
 
   // ── Portierte Server-Logik ──────────────────────────────────────────────────
@@ -769,8 +904,9 @@
   }
 
   window.LocalDB = {
-    hasVault, isUnlocked, setup, unlock, lock, changePassword,
-    exportVaultRaw, checkBackup, restoreVault,
+    hasVault, isLegacy, isUnlocked, setup, unlock, lock, changePassword,
+    exportVaultRaw, checkBackup, restoreVault, needsFreshBackup, backupDone,
+    session, fileHead, bioMaterial, unlockBio, gen,
     csvExport, csvFixedSummary
   };
   window.apiFetch = apiFetch;
