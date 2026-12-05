@@ -1,7 +1,7 @@
 'use strict';
 // app.js — UI-Logik des Ausgaben-Trackers. Klassisches Skript (keine Module): die Funktionen sind
 // global, damit die E2E-Suiten (verify-*.mjs) sie direkt aufrufen können.
-const APP_VERSION = '1.12';   // Anzeige in den Einstellungen; muss VERSION_NAME in apk/VERSION entsprechen (build-www.sh setzt es aus VERSION, check-version.mjs prüft es)
+const APP_VERSION = '1.13';   // Anzeige in den Einstellungen; muss VERSION_NAME in apk/VERSION entsprechen (build-www.sh setzt es aus VERSION, check-version.mjs prüft es)
 
 const monthName = (i) => I18N.monthName(i);        // lokalisierter Monatsname (Januar / January)
 const monthShort = (i) => I18N.monthName(i, true); // kurz (Jan)
@@ -41,6 +41,11 @@ function formatDateDE(dateStr) {
   if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return '';
   const [y, m, d] = dateStr.split('-');
   return `${d}.${m}.${y}`;
+}
+// Letzter Tag des laufenden Monats (lokal): späteste Datum für Einträge (Audit run-2 F6)
+function lastOfMonthISO() {
+  const n = new Date(), d = new Date(n.getFullYear(), n.getMonth() + 1, 0);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 function todayISO() {
   // Immer frisch (die APK läuft tagelang) und in LOKALER Zeit — toISOString wäre UTC (Audit run-1 #3)
@@ -528,7 +533,9 @@ function renderAnnual(data) {
           <tbody>
             ${balRows}
             <tr class="total-row">
-              <td>${I18N.t(data.year >= nowD.getFullYear() ? 'annual.toDate' : 'annual.total')}</td>
+              <td>${data.year >= nowD.getFullYear()
+                ? (nowD.getMonth() === 0 ? escapeHtml(monthShort(0)) : escapeHtml(I18N.t('annual.toDate', { a: monthShort(0), m: monthShort(nowD.getMonth()) })))
+                : I18N.t('annual.total')}</td>
               <td>${eur(yInc)}</td>
               <td>${eur(yOut)}</td>
               <td class="${negY}">${signedEur(yBal)}</td>
@@ -592,7 +599,7 @@ function renderFixedCosts(list) {
             ${fc.active
               ? `<button class="action-btn danger" data-action="toggleFixed" data-id="${id}" data-arg="0" title="${escapeHtml(I18N.t('toast.deactivated'))}" aria-label="${escapeHtml(I18N.t('toast.deactivated'))}">${ICON.svg('pause')}</button>`
               : `<button class="action-btn success" data-action="toggleFixed" data-id="${id}" data-arg="1" title="${escapeHtml(I18N.t('toast.activated'))}" aria-label="${escapeHtml(I18N.t('toast.activated'))}">${ICON.svg('play')}</button>
-                 <button class="action-btn danger" data-action="deleteFixed" data-id="${id}" title="${escapeHtml(I18N.t('confirm.delFixed'))}" aria-label="${escapeHtml(I18N.t('confirm.delFixed'))}">${ICON.svg('trash')}</button>`
+                 <button class="action-btn danger" data-action="deleteFixed" data-id="${id}" title="${escapeHtml(I18N.t('dlg.deleteForever'))}" aria-label="${escapeHtml(I18N.t('dlg.deleteForever'))}">${ICON.svg('trash')}</button>`
             }
           </div>
         </div>
@@ -663,6 +670,7 @@ function openExpenseModal(id) {
   pendingLiabId = null;
   const isEdit = !!id;
   $('exp-kind-group').style.display = '';
+  $('exp-date').max = lastOfMonthISO();   // Einträge nach dem laufenden Monat konnte keine Ansicht zeigen (Audit run-2 F6)
   $('exp-date').value = todayISO();
   $('exp-name').value = '';
   $('exp-amount').value = '';
@@ -707,6 +715,9 @@ async function saveExpense() {
     date: $('exp-date').value || todayISO(),
     note: $('exp-note').value.trim()
   };
+  // Datum nach dem laufenden Monat: ablehnen statt einen Eintrag anzulegen, den keine Ansicht zeigen, bearbeiten oder löschen kann (F6).
+  // Routen und Import bleiben großzügig, damit alte Backups mit solchen Einträgen unverändert durchkommen.
+  if (body.date > lastOfMonthISO()) { showToast(I18N.t('err.futureDate'), true); return; }
 
   const btn = $('btn-exp-save');
   btn.disabled = true;
@@ -830,8 +841,8 @@ async function saveFixed() {
   btn.disabled = true;
   try {
     if (editingFixedId) {
-      await apiFetch('PATCH', `/api/fixed-costs/${editingFixedId}`, body);
-      showToast(I18N.t('toast.fcUpdated'));
+      const r = await apiFetch('PATCH', `/api/fixed-costs/${editingFixedId}`, body);
+      showToast(I18N.t(r && r.alreadyResumed ? 'toast.alreadyResumed' : r && r.resumedAsNew ? 'toast.resumedNew' : 'toast.fcUpdated'));
     } else {
       await apiFetch('POST', '/api/fixed-costs', body);
       showToast(I18N.t('toast.fcAdded'));
@@ -848,8 +859,9 @@ async function saveFixed() {
 
 async function toggleFixed(id, active) {
   try {
-    await apiFetch('PATCH', `/api/fixed-costs/${id}`, { active });
-    showToast(active ? I18N.t('toast.activated') : I18N.t('toast.deactivated'));
+    const r = await apiFetch('PATCH', `/api/fixed-costs/${id}`, { active });
+    // Fortsetzen nach einer Pause in einem früheren Monat legt einen neuen Posten ab heute an, die Pause bleibt (Audit run-2 F0)
+    showToast(I18N.t(r && r.alreadyResumed ? 'toast.alreadyResumed' : r && r.resumedAsNew ? 'toast.resumedNew' : (active ? 'toast.activated' : 'toast.deactivated')));
     loadFixedCosts();
     loadDashboard();
   } catch (e) {
@@ -857,8 +869,26 @@ async function toggleFixed(id, active) {
   }
 }
 
+// Kennzeile „Name · Betrag“ für die Rückfragen „Endgültig löschen“ (Audit run-2 F7: ohne Namen fiel ein Tipp auf die falsche Zeile nicht auf)
+async function itemLine(path, id) {
+  try { const it = (await apiFetch('GET', path)).find(x => x.id === id); return it ? '\n\n' + it.name + ' · ' + eur(it.amount) : ''; }
+  catch (_) { return ''; }
+}
 async function deleteFixed(id) {
-  if (!(await ask(I18N.t('confirm.delFixed'), { ok: 'dlg.deleteForever', danger: true }))) return;
+  // Kennzeile mit Zeitraum (Release-Audit R2 F2): nach dem Aufteilen gibt es zwei Posten gleichen Namens — der pausierte trägt die Monate
+  // vor der Pause, die Rückfrage sagt, welcher gemeint ist (und confirm.delFixed, dass er auch aus vergangenen Monaten verschwindet)
+  let line = '';
+  try {
+    const f = (await apiFetch('GET', '/api/fixed-costs')).find(x => x.id === id);
+    if (f) {
+      const d = f.since ? new Date(f.since + 'T00:00:00') : null;
+      line = '\n\n' + f.name + ' · ' + eur(f.amount)
+        + (d ? ' · ' + I18N.t('fixed.sinceShort', { m: monthShort(d.getMonth()), y: d.getFullYear() }) : '')
+        + (!f.active && f.deactivatedAt ? ' · ' + I18N.t('fixed.inactiveSince', { date: formatDateDE(f.deactivatedAt) }) : '');
+    }
+  } catch (_) { line = ''; }
+  if (!unlocked()) return;
+  if (!(await ask(I18N.t('confirm.delFixed') + line, { ok: 'dlg.deleteForever', danger: true }))) return;
   if (!unlocked()) return;
   try {
     await apiFetch('DELETE', `/api/fixed-costs/${id}`);
@@ -1035,7 +1065,9 @@ async function bookLiab(id) {
 }
 
 async function deleteLiab(id) {
-  if (!(await ask(I18N.t('confirm.delLiab'), { ok: 'dlg.deleteForever', danger: true }))) return;
+  const line = await itemLine('/api/liabilities', id);
+  if (!unlocked()) return;
+  if (!(await ask(I18N.t('confirm.delLiab') + line, { ok: 'dlg.deleteForever', danger: true }))) return;
   if (!unlocked()) return;
   try {
     await apiFetch('DELETE', `/api/liabilities/${id}`);
@@ -1054,10 +1086,17 @@ const isNative = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
 async function saveFile(name, content, mime) {
   mime = mime || 'application/octet-stream';
   if (isNative) {
-    const FS = CAP.Plugins && CAP.Plugins.Filesystem;
+    const FS = CAP.Plugins && CAP.Plugins.Filesystem, SH = CAP.Plugins && CAP.Plugins.Share;
     if (!FS) throw new Error('err.filesystem');
-    const w = await FS.writeFile({ path: name, data: content, directory: 'DOCUMENTS', encoding: 'utf8', recursive: true });
-    try { const SH = CAP.Plugins && CAP.Plugins.Share; if (SH) await SH.share({ title: name, url: w.uri }); } catch (_) {}
+    let w = null;
+    try { w = await FS.writeFile({ path: name, data: content, directory: 'DOCUMENTS', encoding: 'utf8', recursive: true }); }
+    catch (_) {
+      // Rückfall in den App-Cache + Teilen (v1.13, Audit run-2 H5, Muster Alien Fitness saveBackupFile): unter Android 5–10 braucht „Documents“
+      // eine Speicher-Berechtigung, die die App bewusst nicht hat; ab Android 11 kann eine gleichnamige Datei einer anderen App das Schreiben blockieren.
+      if (!SH) throw new Error('err.filesystem');
+      w = await FS.writeFile({ path: name, data: content, directory: 'CACHE', encoding: 'utf8', recursive: true });
+    }
+    try { if (SH) await SH.share({ title: name, url: w.uri }); } catch (_) {}
     return;
   }
   const blob = new Blob([content], { type: mime + ';charset=utf-8' });
@@ -1159,24 +1198,43 @@ function restoreBackup(event) {
   };
   reader.readAsText(file);
 }
-function closeRestore() { pendingRestore = null; restoreSrc = null; $('restore-pass').value = ''; closeModal('modal-restore'); }
+// restoreGen (Audit run-2 F2): Abbrechen, Escape, Tipp auf den Hintergrund und jedes Sperren zählen hoch. Eine Wiederherstellung, deren
+// Ableitung danach endet, übernimmt nichts mehr (vorher ersetzte sie die Daten trotz „Abbrechen“ und entsperrte die App).
+let restoreGen = 0;
+function closeRestore() { restoreGen++; pendingRestore = null; restoreSrc = null; $('restore-pass').value = ''; closeModal('modal-restore'); }
 async function saveRestore() {
-  if (!pendingRestore) return;
-  const btn = $('btn-restore'); const errEl = $('restore-err');
-  errEl.textContent = ''; btn.disabled = true;
+  if (!pendingRestore || authBusy) return;
+  authBusy = true;
   try {
-    await window.LocalDB.restoreVault(pendingRestore, $('restore-pass').value);
-    pendingRestore = null; restoreSrc = null; pendingFile = null;   // ein älterer zurückgestellter Verweis gehört nicht zu den neuen Daten
-    $('restore-pass').value = '';
-    closeModal('modal-restore');
-    clearIdle();
-    clearRendered();
-    enterApp();
-    showToast(I18N.t('toast.backupRestored'));
-  } catch (e) { errEl.textContent = tErr(e); }
-  finally { btn.disabled = false; }
+    // Vom Sperrbildschirm über einen vorhandenen Tresor: rote Rückfrage (Entscheidung Nutzer 05.12.2026; Vergessen-Fall bleibt möglich)
+    if (!unlocked() && window.LocalDB.hasVault()) {
+      if (!(await ask(I18N.t('confirm.restoreReplace'), { ok: 'dlg.restoreReplace', danger: true }))) { $('restore-pass').value = ''; maskPasswordFields(); return; }
+      if (!pendingRestore || !$('modal-restore').classList.contains('open')) return;
+    }
+    const gen = ++restoreGen, content = pendingRestore, pw = $('restore-pass').value;
+    const btn = $('btn-restore'); const errEl = $('restore-err');
+    // Feld inzwischen geleert (App war während der Rückfrage im Hintergrund, R3 L2): nicht mit leerem Passwort ableiten — das meldete „Falsches Passwort“
+    if (!pw) { errEl.textContent = I18N.t('err.required'); return; }
+    errEl.textContent = ''; btn.disabled = true;
+    const h0 = awayMark();
+    try {
+      await window.LocalDB.restoreVault(content, pw, () => gen === restoreGen && $('modal-restore').classList.contains('open'));
+      pendingRestore = null; restoreSrc = null; pendingFile = null;   // ein älterer zurückgestellter Verweis gehört nicht zu den neuen Daten
+      $('restore-pass').value = '';
+      closeModal('modal-restore');
+      clearIdle();
+      clearRendered();
+      if (awaySince(h0) > AUTH_AWAY_MS) { lockApp(); showToast(I18N.t('toast.restoredLocked')); return; }
+      enterApp();
+      showToast(I18N.t('toast.backupRestored'));
+    } catch (e) {
+      if (gen === restoreGen && e.message !== 'err.cancelled' && e.message !== 'err.locked') errEl.textContent = tErr(e);
+      if (gen === restoreGen) { $('restore-pass').value = ''; maskPasswordFields(); }   // Fehlversuch: Eingabe nie stehen lassen (R2 A2) — nur die eigene, nie die einer neueren Wahl (R3 L3)
+    } finally { btn.disabled = false; }
+  } finally { authBusy = false; }
 }
-$('restore-pass').addEventListener('keydown', e => { if (e.key === 'Enter') saveRestore(); });
+// preventDefault (Release-Audit R2 A1): ohne ihn landete der keypress auf dem eben fokussierten „Abbrechen“ der neuen Rückfrage und brach sie ab
+$('restore-pass').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveRestore(); } });
 
 // --- EINSTELLUNGEN ---
 function renderSettings() {
@@ -1339,11 +1397,18 @@ function toastAction() { const fn = toastFn; hideToast(); if (typeof fn === 'fun
 // ask(msg,{ok,danger}) liefert ein Promise<boolean>; nur ein Dialog zur Zeit (eine zweite Frage gilt sofort als abgelehnt); Escape/Hintergrund
 // = Abbrechen; Tab pendelt zwischen den Knöpfen; clearRendered() schließt ihn beim Sperren mit false, und JEDER Aufrufer prüft nach dem await
 // seinen Zustand neu (unlocked()? Eintrag noch da?). Text nur per textContent (pre-line macht Absätze aus \n\n). Kein Eingabefeld nötig.
-let dlgResolve = null, dlgPrev = null;
+let dlgResolve = null, dlgPrev = null, dlgOpenedAt = 0;
+// Doppeltipp-Sperre (Audit run-2 F7, Muster Alien Fitness v2.10): der Dialog erscheint sofort beim ersten Tipp, der zweite Tipp eines
+// Doppeltipps landete sonst auf „Endgültig löschen“ an derselben Stelle (OK liegt bei 5–7 % der Scrollstellen auf dem Papierkorb).
+// Programmatische Klicks (isTrusted=false, Tests) und Tastatur (Escape) sind nicht betroffen.
+const DLG_ARM_MS = 400;
+// Zeitpunkt des Tipps: e.timeStamp statt „jetzt“ (hängt der Hauptthread nach dem Öffnen, käme ein früher Tipp sonst erst nach Ablauf an)
+const evtTime = e => (e && e.timeStamp > 0 && e.timeStamp <= performance.now() + 50) ? e.timeStamp : performance.now();
+const dlgTooEarly = e => !!(e && e.isTrusted && evtTime(e) - dlgOpenedAt < DLG_ARM_MS);
 function ask(msg, opt) {
   opt = opt || {}; if (dlgResolve) return Promise.resolve(false);
   return new Promise(res => {
-    dlgResolve = res; dlgPrev = document.activeElement; $('dlg-msg').textContent = msg;
+    dlgResolve = res; dlgPrev = document.activeElement; $('dlg-msg').textContent = msg; dlgOpenedAt = performance.now();
     const b = $('dlg-ok'); b.textContent = I18N.t(opt.ok || 'dlg.ok'); b.classList.toggle('danger', !!opt.danger);
     $('dlg').classList.remove('hidden'); $('dlg-cancel').focus();
   });
@@ -1355,8 +1420,8 @@ function dialogClose(v) {
   if (f && document.contains(f) && typeof f.focus === 'function') { try { f.focus(); } catch (_) { /* Element nicht mehr fokussierbar */ } }
   r(!!v);
 }
-function dialogOk() { dialogClose(true); }
-function dialogCancel() { dialogClose(false); }
+function dialogOk(e) { if (!dlgTooEarly(e)) dialogClose(true); }
+function dialogCancel(e) { if (!(e && e.target && e.target.id === 'dlg' && dlgTooEarly(e))) dialogClose(false); }   // nur der Hintergrund ist gesperrt
 function dialogOpen() { return !!dlgResolve; }
 function dialogKey(ev) {
   if (!dlgResolve) return false;
@@ -1442,6 +1507,7 @@ function showAuth() {
 }
 
 function enterApp() {
+  clearGateInputs();   // während einer laufenden Ableitung Getipptes bleibt nicht im verdeckten Sperrfeld (Release-Audit R2 A4)
   $('auth-setup').classList.remove('active');
   $('auth-unlock').classList.remove('active');
   document.body.classList.remove('locked');
@@ -1449,7 +1515,24 @@ function enterApp() {
   resetIdle();
 }
 
+// Nur ein Entsperren/Einrichten/Wiederherstellen zur Zeit (Audit run-2 F2): Enter in den Passwortfeldern umging den gesperrten Knopf,
+// ein zweites Enter überschrieb eine Sperre Sekunden später (Chromium leitet Schlüssel nacheinander ab). Die Sperr-Generation in
+// local-api.js lässt eine Sperre während der Ableitung gewinnen.
+let authBusy = false;
+// Wegzeit während einer laufenden Ableitung (Audit run-2 F3): ging die App währenddessen in den Hintergrund und kam erst nach langer Zeit
+// zurück (Gerät schlief, Prozess eingefroren), wird nicht entsperrt, sondern gesperrt — das Passwort ist dann erneut nötig.
+const AUTH_AWAY_MS = 60000;
+// Sperrbildschirm-Felder nie stehen lassen (Audit run-2 F1, wie Sachwert-Tresor run-4 #2 / Alien Pass clearGateInputs): nach einem
+// Fehlversuch, beim Sperren, nach einer Wiederherstellung und beim Wechsel in den Hintergrund. Sonst zeigte das Auge ein getipptes
+// Master-Passwort, oder ein Tipp auf „Entsperren“ öffnete die App ohne Eingabe.
+function clearGateInputs() {
+  ['unlock-pass', 'setup-pass1', 'setup-pass2'].forEach(id => { const el = $(id); if (el) el.value = ''; });
+  $('unlock-err').textContent = ''; $('setup-err').textContent = '';
+  maskPasswordFields();
+}
+
 async function doSetup() {
+  if (authBusy) return;
   const p1 = $('setup-pass1').value;
   const p2 = $('setup-pass2').value;
   const errEl = $('setup-err');
@@ -1457,33 +1540,39 @@ async function doSetup() {
   if (p1.length < 8) { errEl.textContent = I18N.t('err.shortPass'); return; }
   if (p1 !== p2) { errEl.textContent = I18N.t('toast.passMismatch'); return; }
   const btn = $('setup-btn');
-  btn.disabled = true;
+  btn.disabled = true; authBusy = true;
+  const h0 = awayMark();
   try {
     await window.LocalDB.setup(p1);
     pendingFile = null;   // ein Verweis gehört zum alten Tresor, nie zu einem neu eingerichteten (Tresor-Audit run-6 #5)
     $('setup-pass1').value = '';
     $('setup-pass2').value = '';
+    if (awaySince(h0) > AUTH_AWAY_MS) { lockApp(); showToast(I18N.t('toast.autolocked')); return; }
     enterApp();
     showToast(I18N.t('toast.vaultCreated'));
-  } catch (e) { errEl.textContent = tErr(e); }
-  finally { btn.disabled = false; }
+  } catch (e) { if (e.message !== 'err.locked') errEl.textContent = tErr(e); }
+  finally { btn.disabled = false; authBusy = false; }
 }
 
 async function doUnlock() {
+  if (authBusy || unlocked()) return;
   const errEl = $('unlock-err');
   errEl.textContent = '';
   const btn = $('unlock-btn');
-  btn.disabled = true; btn.textContent = I18N.t('auth.unlocking');
+  btn.disabled = true; btn.textContent = I18N.t('auth.unlocking'); authBusy = true;
   const t0 = Date.now();   // Klickzeit für die Frist des zurückgestellten Imports (Ableitung dauert am Handy Sekunden)
+  const h0 = awayMark();
   try {
-    await window.LocalDB.unlock($('unlock-pass').value);
-    $('unlock-pass').value = '';
+    const pw = $('unlock-pass').value;
+    $('unlock-pass').value = '';   // Eingabe nie stehen lassen, auch nicht bei einem Fehlversuch (F1)
+    await window.LocalDB.unlock(pw);
+    if (awaySince(h0) > AUTH_AWAY_MS) { lockApp(); showToast(I18N.t('toast.autolocked')); return; }
     enterApp();
     runPendingFile(t0);   // Import, der beim Sperren zurückgestellt wurde, läuft jetzt weiter (v1.11)
   } catch (e) {
-    errEl.textContent = tErr(e);
+    if (e.message !== 'err.locked') errEl.textContent = tErr(e);
     maskPasswordFields();   // Fehlversuch: Auge zu (Sperr-Hygiene)
-  } finally { btn.disabled = false; btn.textContent = I18N.t('auth.unlockBtn'); }
+  } finally { btn.disabled = false; btn.textContent = I18N.t('auth.unlockBtn'); authBusy = false; }
 }
 
 // Nach dem Sperren darf nichts Entschlüsseltes im (verdeckten) DOM lesbar bleiben
@@ -1502,10 +1591,10 @@ function clearRendered() {
   $('fc-usage').value = 'privat'; $('fc-active').checked = false; $('restore-file-name').textContent = ''; $('restore-err').textContent = '';
   ['expense-modal-title', 'fixed-modal-title', 'liab-modal-title'].forEach(id => { $(id).textContent = ''; });
   ['modal-expense', 'modal-fixed', 'modal-liab', 'modal-restore'].forEach(id => $(id).classList.remove('open'));
-  pendingRestore = null; restoreSrc = null; lastFocus = null;
+  pendingRestore = null; restoreSrc = null; lastFocus = null; restoreGen++;   // eine laufende Wiederherstellung gilt als abgebrochen (F2)
   $('help-overlay').classList.add('hidden');
   dialogClose(false); hideToast();   // offene Rückfrage verfällt (Aufrufer sieht false), Toast samt „Rückgängig“ weg (v1.9)
-  maskPasswordFields();
+  clearGateInputs();   // Sperrbildschirm-Felder samt Fehlermeldung leeren, Auge zu (F1)
   $('liab-open-total').classList.remove('warn');
   $('set-autolock').value = '5';
   closeMenus(); syncCombos();   // Menüs tragen Kategorienamen; Knopfbeschriftungen den geleerten Selects anpassen
@@ -1528,6 +1617,7 @@ function lockApp() {
   window.LocalDB.lock();
   clearIdle();
   clearRendered();
+  /(?:)/.exec('');   // RegExp.input/lastMatch hielten den zuletzt geprüften entschlüsselten Text (Notiz, Suchbegriff) — Audit run-2, wie Sachwert-Tresor v3.10.1
   showAuth();
 }
 // Auto-Sperre: erst sperren, dann melden (clearRendered räumt den Toast). Wurde dabei ein Import zurückgestellt, sagt der Toast das (v1.11).
@@ -1540,8 +1630,8 @@ function autoLock() {
 }
 
 // Enter-Taste in den Passwortfeldern
-$('setup-pass2').addEventListener('keydown', e => { if (e.key === 'Enter') doSetup(); });
-$('unlock-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
+$('setup-pass2').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doSetup(); } });
+$('unlock-pass').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doUnlock(); } });
 
 // --- AUTO-LOCK (Minuten aus den Einstellungen, 0 = aus) ---
 let idleTimer = null;
@@ -1558,11 +1648,20 @@ function resetIdle() {
   document.addEventListener(evt, () => { if (window.LocalDB.isUnlocked()) resetIdle(); }, { passive: true }));
 // Backgrounding: setTimeout pausiert in eingefrorenen WebViews — beim Zurückkehren
 // die tatsächlich verstrichene Zeit prüfen und ggf. sofort sperren.
-let hiddenAt = 0;
+// Seit v1.13 wird JEDES Verstecken erfasst, auch im gesperrten Zustand (Audit run-2 F3): endete eine Entsperr-Ableitung im Hintergrund,
+// fehlte die Wegzeit, und die App blieb nach Stunden offen. hiddenTotal summiert die Wegzeit für laufende Entsperr-Vorgänge (awaySince).
+// Bekannt (F4): die Wegzeit hängt an der einstellbaren Systemuhr; die uhrfeste Messung (elapsedRealtime) kommt mit dem Fingerabdruck-Release.
+let hiddenAt = 0, hideStart = 0, hiddenTotal = 0;
+function awayMark() { return hiddenTotal; }
+function awaySince(mark) { return hiddenTotal - mark + (document.hidden && hideStart ? Math.max(0, Date.now() - hideStart) : 0); }
 document.addEventListener('visibilitychange', () => {
+  const now = Date.now();
+  // Sperrfelder und das Backup-Passwort nie über eine Abwesenheit retten (F1, Release-Audit R2 A2: das Backup-Passwort ist oft ein altes
+  // Master-Passwort). saveRestore hat das Passwort vor seiner Ableitung schon gelesen; der Datei-Picker versteckt die App vor dem Modal.
+  if (document.hidden) { hiddenAt = now; hideStart = now; clearGateInputs(); $('restore-pass').value = ''; return; }
+  if (hideStart) { const d = now - hideStart; hiddenTotal += d < 0 ? 1e9 : d; hideStart = 0; }   // Uhr zurück = unbekannt = lang
+  const away = hiddenAt ? now - hiddenAt : 0; hiddenAt = 0;
   if (!window.LocalDB.isUnlocked()) return;
-  if (document.hidden) { hiddenAt = Date.now(); return; }
-  const away = hiddenAt ? Date.now() - hiddenAt : 0; hiddenAt = 0;
   const ms = autolockMs();
   // away < 0: Uhr im Hintergrund zurückgestellt — die Wegzeit ist dann unbekannt, also sperren statt den Timer neu zu starten (R3 M1)
   if (ms && (away > ms || away < 0)) autoLock();
@@ -1672,7 +1771,7 @@ const ACTIONS = {
   chip: (_, arg) => setChip(arg), chipAll: () => setChip(null),
   openHelp: () => openHelp(), closeHelp: () => closeHelp(),
   toggleCombo: (_, arg) => toggleCombo(arg), chooseOpt: (_, arg, el) => chooseOpt(arg, el),
-  dialogOk: () => dialogOk(), dialogCancel: () => dialogCancel(), toastAction: () => toastAction(),
+  dialogOk: (_, __, ___, e) => dialogOk(e), dialogCancel: (_, __, ___, e) => dialogCancel(e), toastAction: () => toastAction(),
 };
 const CHANGES = {
   setAutolock: (el) => setAutolock(el.value),
@@ -1683,7 +1782,7 @@ document.addEventListener('click', e => {
   if (!el) return;
   if (el.dataset.overlay && e.target !== el) return;   // Klick im Modal-Inhalt, nicht auf den Hintergrund
   const fn = ACTIONS[el.dataset.action];
-  if (fn) fn(el.dataset.id || undefined, el.dataset.arg, el);
+  if (fn) fn(el.dataset.id || undefined, el.dataset.arg, el, e);   // e: Doppeltipp-Sperre des Dialogs (v1.13)
 });
 document.addEventListener('change', e => {
   const el = e.target.closest('[data-change]');
@@ -1708,6 +1807,13 @@ document.addEventListener('keydown', e => {
   else if ($('modal-restore').classList.contains('open')) closeRestore();
 });
 $('restore-file').addEventListener('change', restoreBackup);
+// Toast über einer offenen Auswahl-Liste (v1.13, Notes-Fassung, Querfund Pass v1.24 / Notes v1.15): die Meldung nimmt Tipps selbst an (sonst traf ein
+// Tipp blind den Knopf darunter), reicht aber einen Tipp auf einen Eintrag einer OFFENEN Liste darunter weiter — sonst blockierte sie die Auswahl.
+$('toast').addEventListener('click', ev => {
+  if (ev.target.closest('#toast-btn')) return;
+  const t = $('toast'); t.style.visibility = 'hidden'; let h = null; try { h = document.elementFromPoint(ev.clientX, ev.clientY); } catch (_) { h = null; } t.style.visibility = '';
+  const o = h && h.closest('.combo-menu:not(.hidden) .combo-opt'); if (o) o.click();
+});
 document.querySelectorAll('form.auth-form').forEach(f => f.addEventListener('submit', e => e.preventDefault()));
 
 // --- START ---

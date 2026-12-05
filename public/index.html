@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#000000">
   <!-- CSP: blockiert jede Netz-Verbindung (connect-src 'none'), fremde Quellen UND Inline-Script (kein 'unsafe-inline'
        in script-src — alle Handler laufen über Event-Delegation in app.js). Exfiltration selbst bei einem XSS-Fund unmöglich. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'">
   <title>Ausgaben-Tracker — Alien Investor</title>
   <script src="theme.js"></script>
   <link href="vendor/fonts/fonts.css" rel="stylesheet">

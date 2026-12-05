@@ -17,10 +17,10 @@ summary: Minimal, offline-first, encrypted personal expense tracker — no accou
 
 description: |
   A minimal, fully offline personal expense tracker. No account, no server, no tracking
-  — all your data stays encrypted on your device and never leaves it.
+  — all your data stays encrypted on your device; it only leaves it when you export a backup or CSV yourself.
 
   Features:
-  - No Android permissions — not even INTERNET; the OS blocks any direct network access (since v1.5).
+  - Not a single system permission — not even INTERNET; the OS blocks any direct network access (since v1.5).
     The APK manifest only lists the app's own signature permission that AndroidX adds automatically; it grants nothing
   - FLAG_SECURE: no screenshots, no screen recording, no preview in recents (v1.5)
   - WebView excluded from the Android autofill framework: a third-party autofill service never sees the

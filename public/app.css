@@ -280,7 +280,7 @@ body.locked .app-main,body.locked .add-btn{display:none!important;}
 /* TOAST */
 .toast{position:fixed;bottom:92px;left:50%;transform:translateX(-50%);background:var(--card-bg);border:1px solid var(--neon-mid);color:var(--neon);padding:10px 18px;border-radius:4px;z-index:500;font-size:.8rem;letter-spacing:1px;box-shadow:0 0 20px rgba(0,255,204,.3);max-width:92vw;text-align:center;opacity:0;transition:opacity .3s;pointer-events:none;}
 .toast.err{border-color:var(--red);color:var(--red);box-shadow:0 0 20px rgba(255,68,102,.3);}
-.toast.show{opacity:1;}   /* Toast selbst bleibt klick-durchlässig (Review v1.9): nur der Knopf nimmt Tipps an */
+.toast.show{opacity:1;pointer-events:auto;}   /* v1.13 (Querfund Pass v1.24 / Notes v1.15): sichtbar undurchlässig — ein Tipp auf die Meldung traf sonst blind den Knopf darunter (Entsperren, Löschen). Unsichtbar bleibt sie durchlässig (Basisregel). Tipps auf Einträge einer offenen Auswahl-Liste reicht app.js weiter. */
 /* Toast mit Knopf (Kit-Stand, v1.9): Flex-Zeile, width:max-content — fixiert mit left:50% bekäme der Toast sonst nur die halbe Fensterbreite (Alien Pass v1.9) */
 .toast{display:flex;align-items:center;justify-content:center;gap:12px;width:max-content;}
 .toast-btn{pointer-events:auto;flex-shrink:0;background:none;border:1px solid var(--neon-mid);border-radius:3px;color:var(--neon);font-family:'Orbitron',sans-serif;font-weight:700;font-size:.66rem;letter-spacing:1px;text-transform:uppercase;padding:6px 10px;cursor:pointer;}

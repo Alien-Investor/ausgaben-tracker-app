@@ -2,6 +2,42 @@
 
 Format: `## vX.Y — YYYY-MM-DD`. Offline-App (Capacitor), Web + APK aus einer Codebasis.
 
+## v1.13 — 2026-12-05
+
+Wartungsrelease nach einem internen Sicherheits-Audit. Kein neues Datenformat: Backups aus v1.13 lassen sich auch in v1.12 einspielen und
+umgekehrt.
+
+- **Fixkosten fortsetzen:** Aktivierst du einen pausierten Posten in einem späteren Monat wieder, legt die App ab heute einen neuen Posten
+  an; der alte bleibt mit seiner Pause stehen. Vorher zählten die pausierten Monate rückwirkend wieder mit, in Übersicht, Jahr und beiden
+  CSV-Exporten. Pause und Fortsetzen im selben Monat aktivieren den Posten einfach wieder. Ein alter Posten „inaktiv ohne Datum“ zählt
+  nach einer Bearbeitung nicht mehr rückwirkend in allen Monaten.
+- **Sperrbildschirm:** Ein eingetipptes Passwort bleibt nicht mehr stehen, weder nach einem Fehlversuch noch beim Sperren, nach einer
+  Wiederherstellung oder beim Wechsel in den Hintergrund. Vorher konnte es nach einer Wiederherstellung vom Sperrbildschirm beim nächsten
+  Sperren schon im Feld stehen.
+- **Entsperren und Wiederherstellen:** „Abbrechen“ während der Schlüsselableitung bricht jetzt wirklich ab (vorher wurden die Daten trotzdem
+  ersetzt), ein Sperren in dieser Zeit gewinnt, ein doppeltes Enter startet keinen zweiten Vorgang mehr. Läuft das Entsperren im
+  Hintergrund zu Ende, zählt die Zeit dort für die Auto-Sperre.
+- **Wiederherstellen vom Sperrbildschirm** fragt vorher nach, weil die vorhandenen Daten auf dem Gerät ersetzt werden.
+- **Löschen:** Die Rückfrage nimmt die Bestätigung erst nach 0,4 Sekunden an (der zweite Tipp eines Doppeltipps auf den Papierkorb bestätigte
+  sonst sofort) und nennt bei Fixkosten und Verbindlichkeiten Name und Betrag.
+- **Meldungen** am unteren Rand lassen einen Tipp nicht mehr zum Knopf darunter durch; eine offene Auswahlliste darunter bleibt bedienbar.
+- **Datum:** Einträge mit einem Datum nach dem laufenden Monat lehnt das Formular ab. Solche Einträge tauchten bis zu ihrem Monat in
+  keiner Liste auf und ließen sich weder bearbeiten noch löschen.
+- **Backups:** Eine Datei aus einem späteren, neueren Format meldet die App als neuere Version statt als falsches Passwort oder
+  ungültige Datei. Steuerzeichen in Namen und Kategorien aus einem Backup werden entfernt, der CSV-Formelschutz erfasst auch sie.
+- **Speichern scheitert** (z. B. Speicher voll): Die Änderung bleibt nicht mehr im Arbeitsspeicher stehen, um beim nächsten Speichern doch
+  geschrieben zu werden.
+- **Export:** Lässt sich die Datei nicht im Ordner „Documents“ ablegen, teilt die App sie aus ihrem Cache.
+- **Android:** Das Teilen-Modul meldet beim Start keinen Empfänger mehr an, den andere Apps erreichen können (eine fremde App konnte die
+  App darüber abstürzen lassen). Weitere Härtung: die CSP verbietet jetzt auch Frames und Worker, die App startet ihren Web-Code immer aus
+  der APK (Live-Update-Weg von Capacitor abgeschaltet), Dateifreigabe nur noch für „Documents“ und den Cache der App (vorher der ganze
+  gemeinsame Speicher). Der Build prüft die fertige APK (Berechtigungen, Signatur, Bildschirmschutz, Teilen-Modul).
+- **Texte:** Hilfe präzisiert („keine einzige System-Berechtigung, nicht einmal Internet“, Auto-Sperre im Hintergrund nach derselben Zeit,
+  Bilanz bis zum laufenden Monat, Daten verlassen das Gerät nur über einen eigenen Export). Die Summenzeile der Bilanz heißt jetzt
+  „Jan–<laufender Monat>“ statt „Bis heute“.
+- **Korrektur zu v1.12:** Die Sperre nach einem Zurückstellen der Uhr greift nur, wenn die Uhr vor den Zeitpunkt zurückgestellt wird, an dem
+  die App in den Hintergrund ging. Eine von der Uhr unabhängige Messung folgt in einem späteren Release.
+
 ## v1.12 — 2026-11-07
 
 Funktionsrelease mit **neuem Datenformat (Tresor-Version 2)**. Backups aus allen bisherigen Versionen laden weiter. Ein Backup, das
@@ -34,8 +70,8 @@ Unterscheidung beim nächsten Speichern verlieren. Auch ohne Einnahmen tauchen d
 - **Kleinere Korrekturen:** Wurden zwei Kategorien gleichzeitig zum Umbenennen geöffnet, konnte der neue Name bei der falschen landen.
   Wurde beim Bearbeiten ein ungültiger Betrag abgelehnt, übernahm die App den geänderten Namen trotzdem, beim nächsten Speichern dann
   dauerhaft. Öffnete sich das Backup-Passwortfenster in den ersten Sekundenbruchteilen nach dem Sperrbildschirm, sprang der Eingabefokus
-  in das Feld dahinter. Wurde die Uhr des Telefons zurückgestellt, während die App entsperrt im Hintergrund lag, sperrte sie beim Öffnen
-  nicht; jetzt sperrt sie (bei eingeschalteter Auto-Sperre).
+  in das Feld dahinter. Wurde die Uhr des Telefons vor den Zeitpunkt zurückgestellt, an dem die App entsperrt in den Hintergrund ging,
+  sperrte sie beim Öffnen nicht; jetzt sperrt sie (bei eingeschalteter Auto-Sperre; Satz präzisiert mit v1.13).
   Der Dateiname des Backups trägt das Ortsdatum (vorher UTC, kurz nach Mitternacht stand dort noch der Vortag).
 
 ## v1.11 — 2026-10-04

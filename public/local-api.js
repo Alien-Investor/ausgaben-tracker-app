@@ -60,6 +60,11 @@
 
   // In-memory Sitzungs-State (nie persistiert außer als verschlüsselter Blob)
   let KEY = null, SALT = null, VAULT = null;
+  // Sperr-Generation (Audit run-2 F2): lock() zählt hoch. unlock/setup/restoreVault merken sie VOR der Schlüsselableitung und übernehmen
+  // danach nur, wenn sie gleich geblieben ist — eine Sperre während PBKDF2 (oder ein zweites Enter) wurde sonst Sekunden später überschrieben.
+  let GEN = 0;
+  // Fortgesetzte Fixkosten dieser Sitzung: ID des alten, pausierten Postens → ID der Fortsetzung (Release-Audit R3 M1). Nur im Arbeitsspeicher.
+  const RESUMED = new Map();
 
   function emptyVault(lang) {
     const l = lang || currentLang();
@@ -88,7 +93,14 @@
   //    was eine Route annimmt, muss den nächsten Entsperr-Lauf unverändert überleben) ──
   // Strikt: nur echte Zahlen / sauber-numerische Strings. "999<svg…>" → 0 (nicht 999). Kein parseFloat.
   const num = x => { const n = typeof x === 'number' ? x : (typeof x === 'string' && x.trim() !== '' ? Number(x) : NaN); return isFinite(n) ? n : 0; };
-  const str = (x, max) => typeof x === 'string' ? x.slice(0, max) : '';
+  // Steuerzeichen (außer Tab/Zeilenumbruch) und Bidi-Steuerzeichen raus (Audit run-2 F8): ein führendes NUL umging den CSV-Formelschutz,
+  // CR/NUL in Kategorienamen wurden im HTML-Attribut zu LF/U+FFFD (verwaiste Kategorie), RLO drehte die Kennzeile der Löschrückfrage um.
+  const CTRL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f‪-‮⁦-⁩]/g;
+  const str = (x, max) => typeof x === 'string' ? x.replace(CTRL, '').slice(0, max) : '';
+  // Einzeilig (Namen, Kategorien): Zeilenumbrüche/Tabs werden Leerzeichen. Kategorie IMMER trim → kürzen → trim, in Sanitizer UND Routen
+  // gleich (Audit run-2: Kategorie trim→slice, Eintrag slice→trim — bei einem Leerzeichen an Stelle 60 passten beide nicht mehr zusammen).
+  const line = (x, max) => str(typeof x === 'string' ? x.replace(/[\r\n\t]+/g, ' ') : x, 4 * max).trim().slice(0, max).trim();
+  const catStr = x => line(x, 60);
   // Nur echte Kalenderdaten YYYY-MM-DD (Audit run-1 #11: „2026-13-45" passierte die alte Regex und wurde
   // zum unsichtbaren Geist, „2026-02-30" rutschte in den März).
   const dateOrNull = x => {
@@ -126,8 +138,10 @@
 
   async function setup(password) {
     if (!password || password.length < 8) throw new Error('err.shortPass');
+    const g = GEN;
     const s = crypto.getRandomValues(new Uint8Array(16));
     const k = await C.deriveKey(password, s);
+    if (g !== GEN) throw new Error('err.locked');
     SALT = s; KEY = k;
     VAULT = emptyVault(currentLang());
     await persist();
@@ -154,8 +168,8 @@
     const seen = new Set();
     const cats = (Array.isArray(v.categories) ? v.categories : [])
       .map(c => typeof c === 'string' ? { name: c } : c)
-      .filter(c => c && typeof c === 'object' && typeof c.name === 'string' && c.name.trim())
-      .map(c => ({ id: uniqueId(c.id), name: c.name.trim().slice(0, 60), kind: kindOf(c.kind) }))
+      .filter(c => c && typeof c === 'object' && typeof c.name === 'string' && catStr(c.name))
+      .map(c => ({ id: uniqueId(c.id), name: catStr(c.name), kind: kindOf(c.kind) }))
       .filter(c => { const k = c.name.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
     // Fehlt eine Art ganz (leerer Tresor, Tresor v1 ohne Einnahme-Kategorien), die Standardliste der aktiven Sprache ergänzen —
     // Namen, die schon (in der anderen Art) vergeben sind, überspringen. Bleibt die Art trotzdem leer (alle Standardnamen belegt), eine
@@ -178,15 +192,15 @@
     out.expenses = (Array.isArray(v.expenses) ? v.expenses : []).filter(e => e && typeof e === 'object').map(e => {
       const kind = kindOf(e.kind);
       return {
-        id: uniqueId(e.id), kind, name: str(e.name, 200), amount: amt(e.amount),
-        category: str(e.category, 60).trim() || (kind === 'income' ? fbInc : fb), date: dateOrNull(e.date) || todayISO(), note: str(e.note, 500)
+        id: uniqueId(e.id), kind, name: line(e.name, 200), amount: amt(e.amount),
+        category: catStr(e.category) || (kind === 'income' ? fbInc : fb), date: dateOrNull(e.date) || todayISO(), note: str(e.note, 500)
       };
     });
     out.fixedCosts = (Array.isArray(v.fixedCosts) ? v.fixedCosts : []).filter(f => f && typeof f === 'object').map(f => {
       const active = f.active !== false;
       return {
-        id: uniqueId(f.id), name: str(f.name, 200), amount: amt(f.amount),
-        period: f.period === 'yearly' ? 'yearly' : 'monthly', category: str(f.category, 60).trim() || fb,
+        id: uniqueId(f.id), name: line(f.name, 200), amount: amt(f.amount),
+        period: f.period === 'yearly' ? 'yearly' : 'monthly', category: catStr(f.category) || fb,
         note: str(f.note, 500), usage: normalizeUsage(f.usage),
         active,
         // Inaktiv ohne gültiges Datum = null = inaktiv für ALLE Monate (Audit run-1 #6, Nachbesserung v1.7.1:
@@ -198,7 +212,7 @@
     // Verbindlichkeiten: gleiche Whitelist-Strenge. done strikt boolean, Datumsfelder
     // (due/doneAt/createdAt) nur als YYYY-MM-DD oder null.
     out.liabilities = (Array.isArray(v.liabilities) ? v.liabilities : []).filter(l => l && typeof l === 'object').map(l => ({
-      id: uniqueId(l.id), name: str(l.name, 200), amount: amt(l.amount),
+      id: uniqueId(l.id), name: line(l.name, 200), amount: amt(l.amount),
       due: dateOrNull(l.due), note: str(l.note, 500),
       done: l.done === true, doneAt: l.done === true ? dateOrNull(l.doneAt) : null,
       createdAt: dateOrNull(l.createdAt) || todayISO()
@@ -214,11 +228,18 @@
   function parseBlob(raw) {
     let blob;
     try { blob = JSON.parse(raw); } catch (e) { throw new Error('err.badBackup'); }
-    if (!blob || typeof blob !== 'object' || blob.magic !== MAGIC) throw new Error('err.badBackup');
+    if (!blob || typeof blob !== 'object') throw new Error('err.badBackup');
+    // Vorwärts-Weiche (Audit run-2 F9, vor dem Formatwechsel mit Argon2id): eine Datei aus einem neueren Format (höhere AIAX-Nummer oder
+    // andere Schlüsselableitung) als „neuere Version“ melden statt als „falsches Passwort“/„keine Backup-Datei“. iter/kdf aus der Datei
+    // werden dabei nur verglichen, NIE verwendet (sonst bestimmte eine fremde Datei die Ableitungskosten).
+    const m = typeof blob.magic === 'string' && /^AIAX(\d{1,4})$/.exec(blob.magic);
+    if (m && Number(m[1]) > 1) throw new Error('err.newerVault');
+    if (blob.magic !== MAGIC) throw new Error('err.badBackup');
+    if ((blob.kdf !== undefined && blob.kdf !== 'PBKDF2-SHA256') || (blob.iter !== undefined && blob.iter !== C.ITER)) throw new Error('err.newerVault');
     if (['iv', 'ct', 'salt'].some(k => typeof blob[k] !== 'string' || !blob[k])) throw new Error('err.badBackup');
-    let salt;
-    try { salt = new Uint8Array(C.b64ToBuf(blob.salt)); C.b64ToBuf(blob.iv); } catch (e) { throw new Error('err.corrupt'); }
-    if (salt.length < 8) throw new Error('err.corrupt');
+    let salt, iv;
+    try { salt = new Uint8Array(C.b64ToBuf(blob.salt)); iv = new Uint8Array(C.b64ToBuf(blob.iv)); } catch (e) { throw new Error('err.corrupt'); }
+    if (salt.length < 16 || iv.length !== 12) throw new Error('err.corrupt');   // die App schreibt immer 16 Byte Salt und 12 Byte IV (F10)
     return { blob, salt };
   }
 
@@ -238,11 +259,13 @@
   async function unlock(password) {
     const raw = localStorage.getItem(LS_KEY);
     if (!raw) throw new Error('err.noVault');
+    const g = GEN;
     const o = await openBlob(raw, password);
+    if (g !== GEN) throw new Error('err.locked');   // währenddessen gesperrt: die Sperre gewinnt (F2)
     KEY = o.key; SALT = o.salt; VAULT = o.vault;
   }
 
-  function lock() { KEY = null; VAULT = null; SALT = null; }
+  function lock() { GEN++; KEY = null; VAULT = null; SALT = null; RESUMED.clear(); }
 
   async function changePassword(oldPw, newPw) {
     if (!isUnlocked()) throw new Error('err.locked');
@@ -277,11 +300,16 @@
   // Backup übernehmen — ERST mit dem Backup-Passwort entschlüsseln und prüfen, DANN den gespeicherten
   // Blob ersetzen (Audit run-1 #1: vorher wurde die einzige Kopie überschrieben, bevor feststand, ob die
   // Datei überhaupt zu öffnen ist). Danach ist der Tresor mit dem Backup-Inhalt entsperrt.
-  async function restoreVault(content, password) {
+  // stillWanted (Audit run-2 F2): der Aufrufer sagt nach der Schlüsselableitung, ob die Wiederherstellung noch gewollt ist (Abbrechen während
+  // PBKDF2 ersetzte die Daten vorher trotzdem). Erst prüfen, dann schreiben — eine Sperre währenddessen lässt den alten Tresor stehen.
+  async function restoreVault(content, password, stillWanted) {
     const raw = String(content);
+    const g = GEN;
     const o = await openBlob(raw, password);
+    if (g !== GEN) throw new Error('err.locked');
+    if (typeof stillWanted === 'function' && !stillWanted()) throw new Error('err.cancelled');
     localStorage.setItem(LS_KEY, raw);
-    KEY = o.key; SALT = o.salt; VAULT = o.vault;
+    KEY = o.key; SALT = o.salt; VAULT = o.vault; RESUMED.clear();
   }
 
   // ── Portierte Server-Logik ──────────────────────────────────────────────────
@@ -338,9 +366,10 @@
       fixed_total: fixedTotal, variable_total: variableTotal, total,
       prev_total: prevTotal,
       delta_pct: prevTotal > 0 ? ((total - prevTotal) / prevTotal * 100) : null,
-      active_fixed_costs: activeFixed, current_expenses: currentExpenses,
+      // Kopien, keine lebenden Tresor-Objekte (Release-Audit R2: eine Änderung am Ergebnis änderte sonst den Tresor ohne Prüfung)
+      active_fixed_costs: activeFixed.map(x => Object.assign({}, x)), current_expenses: currentExpenses.map(x => Object.assign({}, x)),
       // Bilanz (v1.12): has_income = irgendeine Einnahme im Tresor → Bilanz-Karte und Einnahmen-Abschnitt sichtbar (auch in Monaten mit 0 €)
-      has_income: incomes.length > 0, current_incomes: currentIncomes,
+      has_income: incomes.length > 0, current_incomes: currentIncomes.map(x => Object.assign({}, x)),
       income_total: incomeTotal, balance: incomeTotal - total
     };
   }
@@ -370,7 +399,8 @@
   function csvRows(rows) {
     // Formel-Injection neutralisieren (=,+,-,@ sowie Whitespace/Tab/CR am Zellanfang würden in Excel/Calc
     // als Formel laufen — auch " =1+1" nach dem Trimmen mancher Importe)
-    const cell = v => { let s = String(v); if (/^[\s=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+    // Seit v1.13 auch Steuerzeichen und Vollbreiten-Zeichen am Anfang (Audit run-2 F8: ein führendes NUL umging den Schutz, LibreOffice rechnete)
+    const cell = v => { let s = String(v); if (/^[\s\x00-\x1f\x7f=+\-@＝＋－＠]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
     return rows.map(r => r.map(cell).join(',')).join('\r\n');
   }
 
@@ -449,8 +479,29 @@
   }
   const err = (msg) => { throw new Error(msg); };
 
+  // Schreibende Anfragen: scheitert das Speichern (z. B. QuotaExceededError), bleibt die Änderung nicht im RAM stehen, um mit dem nächsten
+  // Speichern doch festgeschrieben zu werden (Wartung v1.12 R2 (2), Querfund Alien Fitness C1). Schnappschuss vor der Anfrage; zurück nur,
+  // wenn sich der Tresor wirklich geändert hat und noch derselbe ist (nicht gesperrt/ersetzt). Abgewiesene Eingaben ändern nichts (N6).
+  // Schreibende Anfragen laufen nacheinander (Release-Audit R2 F4): so gehört jeder Schnappschuss genau einer Anfrage — vorher konnte eine
+  // abgewiesene Anfrage die gleichzeitige, gültige zurücknehmen, und die andere meldete grundlos „gesperrt“.
+  let writeQ = Promise.resolve();
   async function apiFetch(method, path, body) {
     if (!isUnlocked()) throw new Error('err.locked');
+    if (method === 'GET') return route(method, path, body);
+    const run = writeQ.then(async () => {
+      if (!isUnlocked()) throw new Error('err.locked');   // während des Wartens gesperrt
+      const vault = VAULT, snap = JSON.stringify(VAULT);
+      try { return await route(method, path, body); }
+      catch (e) {
+        if (VAULT === vault && JSON.stringify(VAULT) !== snap) VAULT = JSON.parse(snap);
+        throw e;
+      }
+    });
+    writeQ = run.catch(() => {});
+    return run;
+  }
+
+  async function route(method, path, body) {
     const { segs, query } = parse(path); // segs: ['api', ...]
     const res = segs[1];                  // 'expenses' | 'fixed-costs' | 'dashboard' | ...
     const id = segs[2];
@@ -459,7 +510,8 @@
     if (res === 'settings') {
       if (method === 'GET') return Object.assign({}, VAULT.settings);
       if (method === 'PUT') {
-        const a = Number(body && body.autolock);
+        const v = body && body.autolock;   // nur Zahl oder Zahl-Text: Number(null/''/false) wäre 0 = „Aus“ (Audit run-2 Hinweis)
+        const a = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
         if (!AUTOLOCK_CHOICES.includes(a)) err('err.badValue');
         VAULT.settings.autolock = a; await persist(); return Object.assign({}, VAULT.settings);
       }
@@ -469,7 +521,7 @@
     // Name gekappt (60), Dubletten case-insensitiv abgewiesen. Umbenennen zieht die
     // category-Felder aller Einträge nach; Löschen verschiebt sie in die Auffang-Kategorie.
     if (res === 'categories') {
-      const catName = x => String(x || '').trim().slice(0, 60);
+      const catName = x => catStr(typeof x === 'string' ? x : '');
       const exists = (name, exceptId) => VAULT.categories.find(c => c.id !== exceptId && c.name.toLowerCase() === name.toLowerCase());
       // Umhängen nur innerhalb DERSELBEN Art (Review v1.12 N2): ein Eintrag mit verwaistem Namen der anderen Art bleibt, wo er ist.
       // Fixkosten sind immer Ausgaben.
@@ -530,40 +582,66 @@
       if (method === 'GET' && !id) return VAULT.fixedCosts.map(fc => Object.assign({}, fc));
       if (method === 'POST') {
         const { name, amount, period, category, note, since, usage } = body || {};
-        const n = str(name, 200).trim();
+        const n = line(name, 200);
         if (!n || amount === undefined) err('err.required');
         const entry = {
           id: uuid(), name: n, amount: routeAmount(amount),
-          period: period === 'yearly' ? 'yearly' : 'monthly', category: str(category, 60).trim() || fallbackCategory(),
+          period: period === 'yearly' ? 'yearly' : 'monthly', category: catStr(category) || fallbackCategory(),
           note: str(note, 500), usage: normalizeUsage(usage), active: true, deactivatedAt: null,
           // since: null = „gilt für alle Monate" (leeres Feld bleibt leer, wird NICHT zu heute — Audit run-1 #2)
           since: since === undefined ? todayISO() : dateOrNull(since)
         };
-        VAULT.fixedCosts.push(entry); await persist(); return entry;
+        VAULT.fixedCosts.push(entry); await persist(); return Object.assign({}, entry);
       }
       const idx = VAULT.fixedCosts.findIndex(fc => fc.id === id);
       if (method === 'PATCH') {
         if (idx === -1) err('err.notFound');
-        const fc = VAULT.fixedCosts[idx];
+        const old = VAULT.fixedCosts[idx];
         const { name, amount, period, category, note, since, usage, active } = body || {};
         // Erst prüfen, dann ändern: ein abgelehnter Betrag ließ den neuen Namen sonst im RAM stehen (Review v1.12 N6)
-        const n = name !== undefined ? str(name, 200).trim() : null;
+        const n = name !== undefined ? line(name, 200) : null;
         if (name !== undefined && !n) err('err.required');
         const a = amount !== undefined ? routeAmount(amount) : null;
+        // nur echte Wahrheitswerte zählen (Boolean("false") war true; R2: 'true'/1/null pausierten sonst) — alles andere lässt den Zustand stehen
+        const act = typeof active === 'boolean' ? active : undefined;
+        const isActive = act === undefined ? old.active : act;
+        const thisMonth = todayISO().slice(0, 7);
+        // Fortsetzen nach einer Pause in einem FRÜHEREN Monat (Audit run-2 F0, Entscheidung Nutzer 05.12.2026: aufteilen): der alte Posten
+        // bleibt unverändert mit seiner Pause stehen, ein neuer läuft ab heute und bekommt alle Änderungen dieser Anfrage. Vorher löschte
+        // deactivatedAt = null die Pause, alle pausierten Monate zählten wieder (Jahr, Übersicht, beide CSV). Gleicher Monat: nur aktivieren.
+        // „Inaktiv ohne Datum" (Altdaten, inaktiv in allen Monaten) zählt als Pause vor diesem Monat.
+        const split = isActive && !old.active && (!old.deactivatedAt || old.deactivatedAt.slice(0, 7) < thisMonth);
+        // Schon fortgesetzt (Release-Audit R2 F1, R3 M1): wird der alte, pausierte Posten in derselben Sitzung noch einmal fortgesetzt (zweiter Tipp,
+        // „Aktiv“ im Formular des alten Postens), ändert die Anfrage nichts und meldet das — sonst zählte jede Runde die Kosten ein weiteres Mal.
+        // Verknüpfung EXAKT über RESUMED (alte ID → neue ID, nur im Arbeitsspeicher, leer nach dem Sperren). Die erste Fassung suchte den Zwilling
+        // über Name/Periode/Kategorie/Nutzung und überschrieb so einen fremden Posten gleichen Namens (R3 M1). Felder aus dem Formular des alten
+        // Postens erreichen die Fortsetzung nie (R3 L1). Über eine Sperre hinweg entsteht schlimmstenfalls ein sichtbares Doppel, das man löscht.
+        const pauseMonth = old.deactivatedAt ? old.deactivatedAt.slice(0, 7) : thisMonth;
+        const twin = split && RESUMED.has(old.id) ? VAULT.fixedCosts.find(f => f.id === RESUMED.get(old.id) && f.active) : null;
+        if (twin) return Object.assign({}, twin, { alreadyResumed: true });
+        const fc = split ? Object.assign({}, old, { id: uuid(), active: true, deactivatedAt: null }) : old;
         if (name !== undefined) fc.name = n;
         if (amount !== undefined) fc.amount = a;
         if (period !== undefined) fc.period = period === 'yearly' ? 'yearly' : 'monthly';
-        if (category !== undefined) fc.category = str(category, 60).trim() || fallbackCategory();
+        if (category !== undefined) fc.category = catStr(category) || fallbackCategory();
         if (note !== undefined) fc.note = str(note, 500);
         if (since !== undefined) fc.since = dateOrNull(since);
         if (usage !== undefined) fc.usage = normalizeUsage(usage);
-        if (active !== undefined) {
-          const isActive = Boolean(active);
-          fc.active = isActive;
-          if (!isActive && !fc.deactivatedAt) fc.deactivatedAt = todayISO();
-          else if (isActive) fc.deactivatedAt = null;
+        if (split) {
+          // der neue Posten beginnt frühestens im Pausenmonat (R2 F3: ein bewusst gesetztes Datum zwischen Pause und heute bleibt; ein früheres
+          // — etwa das alte Seit-Datum aus dem Formular — würde die Pause wieder überdecken und wird zu heute)
+          if (!fc.since || fc.since.slice(0, 7) < pauseMonth) fc.since = todayISO();
+          VAULT.fixedCosts.push(fc); RESUMED.set(old.id, fc.id);   // synchron vor dem await: eine zweite Anfrage (Schreibschlange) sieht die Verknüpfung
+          await persist(); return Object.assign({}, fc, { resumedAsNew: true });
         }
-        await persist(); return fc;
+        if (act !== undefined) {
+          // Datum nur beim echten Wechsel aktiv → inaktiv (Audit run-2 F5): ein Altposten „inaktiv ohne Datum" bekam beim Bearbeiten heute
+          // gestempelt und zählte dann in allen Monaten davor
+          if (!act && fc.active) fc.deactivatedAt = todayISO();
+          else if (act) fc.deactivatedAt = null;
+          fc.active = act;
+        }
+        await persist(); return Object.assign({}, fc);
       }
       if (method === 'DELETE') {
         if (idx === -1) err('err.notFound');
@@ -573,12 +651,11 @@
 
     // --- liabilities (Verbindlichkeiten) ---
     // Sortierung: offene zuerst (Fälligkeit aufsteigend, ohne Datum ans Ende), dann erledigte
-    // (zuletzt erledigte oben). Betrag strikt Number() — kein parseFloat.
+    // (zuletzt erledigte oben). Seit v1.13 dieselben Primitive wie Sanitizer und übrige Routen (Wartung v1.12 R2 (1): die eigenen Helfer
+    // nahmen 1e300 und 2026-13-45 an, nach dem nächsten Entsperren standen dort 1e12 bzw. null).
     if (res === 'liabilities') {
-      const amt = x => { const n = Number(x); return isFinite(n) && n >= 0 ? n : null; };
-      const dateOrNull = x => (typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x)) ? x : null;
       if (method === 'GET' && !id) {
-        return VAULT.liabilities.slice().sort((a, b) => {
+        return VAULT.liabilities.map(l => Object.assign({}, l)).sort((a, b) => {
           if (a.done !== b.done) return a.done ? 1 : -1;
           if (!a.done) return (a.due || '9999').localeCompare(b.due || '9999') || (a.createdAt || '').localeCompare(b.createdAt || '');
           return (b.doneAt || '').localeCompare(a.doneAt || '');
@@ -586,31 +663,33 @@
       }
       if (method === 'POST') {
         const { name, amount, due, note } = body || {};
-        const a = amt(amount);
-        if (!name || a === null) err('err.required');
+        const n = line(name, 200);
+        if (!n || amount === undefined || amount === null || amount === '') err('err.required');
         const entry = {
-          id: uuid(), name: String(name).trim().slice(0, 200), amount: a,
-          due: dateOrNull(due), note: String(note || '').slice(0, 500),
+          id: uuid(), name: n, amount: routeAmount(amount),
+          due: dateOrNull(due), note: str(note, 500),
           done: false, doneAt: null, createdAt: todayISO()
         };
-        VAULT.liabilities.push(entry); await persist(); return entry;
+        VAULT.liabilities.push(entry); await persist(); return Object.assign({}, entry);
       }
       const idx = VAULT.liabilities.findIndex(l => l.id === id);
       if (method === 'PATCH') {
         if (idx === -1) err('err.notFound');
         const l = VAULT.liabilities[idx];
         const { name, amount, due, note, done } = body || {};
-        const a = amount !== undefined ? amt(amount) : null;   // erst prüfen, dann ändern (Review v1.12 N6)
-        if (amount !== undefined && a === null) err('err.badAmount');
-        if (name !== undefined) l.name = String(name).trim().slice(0, 200);
+        // erst prüfen, dann ändern (Review v1.12 N6)
+        const n = name !== undefined ? line(name, 200) : null;
+        if (name !== undefined && !n) err('err.required');
+        const a = amount !== undefined ? routeAmount(amount) : null;
+        if (name !== undefined) l.name = n;
         if (amount !== undefined) l.amount = a;
         if (due !== undefined) l.due = dateOrNull(due);
-        if (note !== undefined) l.note = String(note || '').slice(0, 500);
+        if (note !== undefined) l.note = str(note, 500);
         if (done !== undefined) {
           l.done = done === true;
           l.doneAt = l.done ? todayISO() : null;
         }
-        await persist(); return l;
+        await persist(); return Object.assign({}, l);
       }
       if (method === 'DELETE') {
         if (idx === -1) err('err.notFound');
@@ -638,24 +717,27 @@
         if (VAULT.expenses.some(e => e.id === eid)) err('err.undoGone');
         // Name wie im Sanitizer (leer erlaubt — Altbestände/Backups können namenlose Einträge tragen, Review v1.9)
         const kind = kindOf(src.kind);
+        // Kategorie inzwischen umbenannt/gelöscht (innerhalb der 6 s)? Dann Auffang-Kategorie dieser Art statt eines verwaisten Namens (Audit run-2 Hinweis)
+        const cat = catStr(src.category);
+        const known = cat && VAULT.categories.some(c => c.kind === kind && c.name === cat);
         const entry = {
-          id: eid, kind, name: str(src.name, 200).trim(), amount: routeAmount(src.amount),
-          category: str(src.category, 60).trim() || fallbackCategory(kind), date: dateOrNull(src.date) || todayISO(), note: str(src.note, 500)
+          id: eid, kind, name: line(src.name, 200), amount: routeAmount(src.amount),
+          category: known ? cat : fallbackCategory(kind), date: dateOrNull(src.date) || todayISO(), note: str(src.note, 500)
         };
         const at = Math.min(Math.max(Math.trunc(num(body.index)), 0), VAULT.expenses.length);
-        VAULT.expenses.splice(at, 0, entry); await persist(); return entry;
+        VAULT.expenses.splice(at, 0, entry); await persist(); return Object.assign({}, entry);
       }
       // kind (v1.12): 'income' = Einnahme, alles andere = Ausgabe. Betrag bleibt positiv (routeAmount), die Art trägt die Richtung.
       if (method === 'POST') {
         const { name, amount, category, date, note } = body || {};
         const kind = kindOf(body && body.kind);
-        const n = str(name, 200).trim();
+        const n = line(name, 200);
         if (!n || amount === undefined) err('err.required');
         const entry = {
           id: uuid(), kind, name: n, amount: routeAmount(amount),
-          category: str(category, 60).trim() || fallbackCategory(kind), date: dateOrNull(date) || todayISO(), note: str(note, 500)
+          category: catStr(category) || fallbackCategory(kind), date: dateOrNull(date) || todayISO(), note: str(note, 500)
         };
-        VAULT.expenses.push(entry); await persist(); return entry;
+        VAULT.expenses.push(entry); await persist(); return Object.assign({}, entry);
       }
       const idx = VAULT.expenses.findIndex(e => e.id === id);
       if (method === 'PATCH') {
@@ -663,16 +745,18 @@
         const e = VAULT.expenses[idx];
         const { name, amount, category, date, note, kind } = body || {};
         // Erst prüfen, dann ändern (Review v1.12 N6)
-        const n = name !== undefined ? str(name, 200).trim() : null;
+        const n = name !== undefined ? line(name, 200) : null;
         if (name !== undefined && !n) err('err.required');
         const a = amount !== undefined ? routeAmount(amount) : null;
         if (name !== undefined) e.name = n;
         if (amount !== undefined) e.amount = a;
+        const kindChanged = kind !== undefined && kindOf(kind) !== kindOf(e.kind);
         if (kind !== undefined) e.kind = kindOf(kind);
-        if (category !== undefined) e.category = str(category, 60).trim() || fallbackCategory(e.kind);
+        if (category !== undefined) e.category = catStr(category) || fallbackCategory(e.kind);
+        else if (kindChanged) e.category = fallbackCategory(e.kind);   // Art gewechselt ohne Kategorie: nie den Namen der anderen Liste behalten
         if (date !== undefined) e.date = dateOrNull(date) || e.date;
         if (note !== undefined) e.note = str(note, 500);
-        await persist(); return e;
+        await persist(); return Object.assign({}, e);
       }
       if (method === 'DELETE') {
         if (idx === -1) err('err.notFound');

@@ -2,5 +2,6 @@
   "appId": "org.alieninvestor.ausgaben",
   "appName": "Ausgaben-Tracker",
   "webDir": "www",
-  "android": { "allowMixedContent": false }
+  "android": { "allowMixedContent": false },
+  "cordova": { "preferences": { "DisableDeploy": "true" } }
 }
