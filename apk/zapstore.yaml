@@ -20,8 +20,12 @@ description: |
   — all your data stays encrypted on your device; it only leaves it when you export a backup or CSV yourself.
 
   Features:
-  - Not a single system permission — not even INTERNET; the OS blocks any direct network access (since v1.5).
-    The APK manifest only lists the app's own signature permission that AndroidX adds automatically; it grants nothing
+  - No INTERNET permission — the OS blocks any direct network access (since v1.5). The only system permission is the one for
+    the fingerprint sensor (USE_BIOMETRIC; USE_FINGERPRINT up to Android 8.1), since v2.0; the manifest also lists the app's own
+    signature permission that AndroidX adds automatically — it grants nothing
+  - Optional fingerprint unlock (v2.0): a random key in the Android Keystore, released only after a strong fingerprint, unlocks
+    the data key; the master password is required again after a restart (by default), a password change or a newly enrolled
+    fingerprint (with a persistent warning). Nothing of it goes into backups
   - FLAG_SECURE: no screenshots, no screen recording, no preview in recents (v1.5)
   - WebView excluded from the Android autofill framework: a third-party autofill service never sees the
     passphrase fields and cannot offer to save them (v1.10)
@@ -36,8 +40,9 @@ description: |
   - Tax usage per fixed cost (private / business / partial)
   - Debts / liabilities (v1.6): note open payments with amount, due date and note,
     tick them off, overdue items highlighted — optionally book a settled item as an expense
-  - Encrypted vault: master password, AES-256-GCM, key via PBKDF2-SHA256 (600k iterations),
-    auto-lock after inactivity
+  - Encrypted vault: master password, AES-256-GCM; an Argon2id-derived key (64 MiB, 3 passes) wraps a random data key (v2.0;
+    vaults and backups from v1.13 and older are converted on first use), auto-lock after inactivity with the time in the
+    background measured by the clock since boot, failed-attempt brake; excluded from system cloud backup and device transfer
   - Encrypted .vault backup: export and import to move between devices — the import asks
     for the backup's password and only replaces existing data once the backup opens (v1.7);
     if the app auto-locks while the file picker is open, the restore continues after unlocking within five minutes (v1.11)
@@ -51,7 +56,7 @@ description: |
   - Confirmations in the app's own style instead of the Android system dialog, which was not
     covered by the app's screenshot protection; "Undo" for six seconds after deleting an expense (v1.9)
 
-  Works completely offline — built entirely on native WebCrypto, no external dependencies.
+  Works completely offline — WebCrypto plus Argon2id as WebAssembly (bundled hash-wasm 4.12.0, pinned by hash), no network access.
 
   Signing certificate SHA-256 (verify with AppVerifier), identical for every version:
   DB:C5:08:71:53:B4:59:21:82:DD:13:1A:73:0C:11:A0:F7:12:4E:34:42:6C:54:2B:4B:A6:88:5A:B1:CC:01:0E

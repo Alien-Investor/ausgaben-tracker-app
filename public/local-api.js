@@ -320,6 +320,7 @@
   async function unlock(password, wantX) {
     const raw = localStorage.getItem(LS_KEY);
     if (!raw) throw new Error('err.noVault');
+    if (!password) throw new Error('err.required');   // leer: nichts ableiten (hash-wasm wirft sonst, Meldung „Speicher“)
     await needArgon();
     const g = GEN;
     const o = await openText(raw, password, !!wantX);
@@ -342,7 +343,7 @@
     if (!isUnlocked()) throw new Error('err.locked');
     await needArgon();
     // 1) aktuelles Passwort gegen den Slot der laufenden Sitzung prüfen (echtes Auspacken, kein Vergleich)
-    const vault = VAULT, old = { DEK, KDF, WRAP };
+    const old = { DEK, KDF, WRAP };
     try { const k = await C.deriveKek(C.passBytes(oldPw), old.KDF); await C.unwrapDek(old.WRAP, k, old.KDF, false); }
     catch (e) { throw isWrongPass(e) ? new Error('err.wrongCurrentPass') : kdfErr(e); }
     if (!newPw || newPw.length < 8) throw new Error('err.shortPass');
@@ -355,14 +356,18 @@
     const kek = await kekFor(newPw, kdf);
     const wrap = await C.wrapDek(await C.newDek(), kek, kdf);
     const dek = await C.unwrapDek(wrap, kek, kdf, false);
-    if (!DEK || VAULT !== vault) throw new Error('err.locked');   // währenddessen gesperrt: neuen Schlüssel nicht in den RAM holen
-    DEK = dek; KDF = kdf; WRAP = wrap;
-    try { await persist(); }
-    catch (e) {
-      // Speicher hält weiter den Blob mit dem alten Passwort — RAM passend zurück (beim Sperren ist er ohnehin leer)
-      if (e.message !== 'err.locked') { DEK = old.DEK; KDF = old.KDF; WRAP = old.WRAP; }
-      throw e;
-    }
+    // 3) Tausch + Speichern IN der Schreibschlange (Audit run-3 #7): vorher ersetzte das Rückrollen einer gleichzeitigen, gescheiterten Anfrage das
+    //    VAULT-Objekt, und der Wechsel brach als „gesperrt“ still ab. Geprüft wird die Schlüsselgeneration, zurückgerollt nach Zustand, nicht nach Meldung.
+    await serial(async () => {
+      if (!DEK || DEK !== old.DEK || KDF !== old.KDF || WRAP !== old.WRAP) throw new Error('err.locked');   // gesperrt, ersetzt oder schon gewechselt
+      DEK = dek; KDF = kdf; WRAP = wrap;
+      try { await persist(); }
+      catch (e) {
+        // Speicher hält weiter den Blob mit dem alten Passwort — RAM passend zurück, solange noch unsere Generation gilt
+        if (DEK === dek && KDF === kdf && WRAP === wrap) { DEK = old.DEK; KDF = old.KDF; WRAP = old.WRAP; }
+        throw e;
+      }
+    });
     dropPre();                                       // Sicherungskopie trüge noch das alte Passwort
   }
 
@@ -404,8 +409,8 @@
     try { const key = await C.bioKey(secret); dek = await C.unwrapDek(blob, key, f.kdf, false, 'bio'); }
     catch (_) { throw new Error('bio.invalid'); }
     let v; try { v = await C.decryptBody(f.body, dek, f.kdf); } catch (_) { throw new Error('err.fileBody'); }   // Slot hat ausgepackt: Datei verändert, Slot bleibt
+    if (g !== GEN || VAULT) throw new Error('err.locked');   // zwischendurch gesperrt oder anders entsperrt — VOR dem Sanitizer (RegExp-Reste, run-3)
     const vault = sanitizeVault(checkContent(v));
-    if (g !== GEN || VAULT) throw new Error('err.locked');   // zwischendurch gesperrt oder anders entsperrt
     DEK = dek; KDF = f.kdf; WRAP = f.wrap; VAULT = vault;
     dropPre();
   }
@@ -620,10 +625,12 @@
   // Schreibende Anfragen laufen nacheinander (Release-Audit R2 F4): so gehört jeder Schnappschuss genau einer Anfrage — vorher konnte eine
   // abgewiesene Anfrage die gleichzeitige, gültige zurücknehmen, und die andere meldete grundlos „gesperrt“.
   let writeQ = Promise.resolve();
+  // Eine Aufgabe hinten an die Schreibschlange hängen (auch für den Schlüsseltausch beim Passwortwechsel, Audit run-3 #7)
+  function serial(fn) { const run = writeQ.then(fn); writeQ = run.catch(() => {}); return run; }
   async function apiFetch(method, path, body) {
     if (!isUnlocked()) throw new Error('err.locked');
     if (method === 'GET') return route(method, path, body);
-    const run = writeQ.then(async () => {
+    return serial(async () => {
       if (!isUnlocked()) throw new Error('err.locked');   // während des Wartens gesperrt
       const vault = VAULT, snap = JSON.stringify(VAULT);
       try { return await route(method, path, body); }
@@ -632,8 +639,6 @@
         throw e;
       }
     });
-    writeQ = run.catch(() => {});
-    return run;
   }
 
   async function route(method, path, body) {

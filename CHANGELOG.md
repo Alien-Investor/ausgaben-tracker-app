@@ -2,6 +2,32 @@
 
 Format: `## vX.Y — YYYY-MM-DD`. Offline-App (Capacitor), Web + APK aus einer Codebasis.
 
+## v2.0 — 2026-12-06
+
+Neues Dateiformat. Beim ersten Entsperren stellt die App deine Daten selbst um, dafür braucht es nur dein Master-Passwort. Alte Backups
+(.vault aus Version 1.13 und älter) lassen sich weiter einspielen und werden dabei umgestellt. **Backups aus Version 2.0 öffnet erst
+Version 2.0 oder neuer;** Version 1.13 meldet bei ihnen „neuere Version“.
+
+- **Argon2id statt PBKDF2.** Aus dem Master-Passwort leitet Argon2id (64 MiB Speicher, 3 Durchgänge) einen Schlüssel ab, der einen
+  zufälligen Datenschlüssel verpackt. Argon2id braucht für jeden Rateversuch viel Speicher und bremst so das Durchprobieren eines
+  gestohlenen Backups auf Grafikkarten deutlich stärker als die bisherige Ableitung. Ein Passwortwechsel erneuert auch den Datenschlüssel.
+  Nach der Umstellung empfiehlt der Backup-Tab ein frisches Backup im neuen Format.
+- **Fingerabdruck-Entsperren (optional, Einstellungen).** Wie in Alien Pass und Sachwert-Tresor: Ein Zufallsschlüssel im
+  Android-Keystore, freigegeben nur nach einem starken Fingerabdruck, schließt den Datenschlüssel auf; nichts davon gelangt in Backups.
+  Das Master-Passwort bleibt der eigentliche Schutz: Es wird nach jedem Neustart des Handys verlangt (abwählbar beim Aktivieren), nach
+  einem Passwortwechsel und sobald im System ein neuer Fingerabdruck eingerichtet wird — dann warnt die App dauerhaft, bis du es liest.
+  „Jetzt sperren“ und das Schloss oben verlangen beim nächsten Entsperren bewusst das Passwort.
+- **Fehlversuchs-Bremse.** Ab dem dritten falschen Passwort wartet die App vor dem nächsten Versuch, steigend bis 30 Sekunden.
+- **Auto-Sperre uhrfest.** Die Zeit im Hintergrund misst die Android-App jetzt mit der Uhr seit dem Gerätestart. Wer die Systemuhr
+  zurückstellt, umgeht die Auto-Sperre nicht mehr.
+- **Berechtigung:** Die App fordert jetzt die Berechtigung für den Fingerabdrucksensor an (bis Android 8.1 unter einem zweiten, älteren
+  Namen). Eine Internet-Berechtigung hat sie weiterhin nicht.
+- **Handbuch:** Pausieren und Fortsetzen von Fixkosten, Löschen, Datum bis Monatsende, Argon2id, Bremse, Fingerabdruck.
+- **Internes Sicherheits-Audit vor dem Release** (samt zweiter Meinung durch andere Modelle): u. a. bleibt das Master-Passwort immer
+  benutzbar, auch wenn ein Fingerabdruck-Dialog hängen bleibt; die Fehlversuchs-Bremse kann den Zugang nach einer Uhrverstellung nicht
+  mehr dauerhaft sperren; die App ist auch von der Geräteübertragung des Systems ausgenommen; die Felder für den Passwortwechsel werden
+  nach einem Fehlversuch und beim Wechsel in den Hintergrund geleert; strengere Prüfung der fertigen APK beim Bauen.
+
 ## v1.13 — 2026-12-05
 
 Wartungsrelease nach einem internen Sicherheits-Audit. Kein neues Datenformat: Backups aus v1.13 lassen sich auch in v1.12 einspielen und

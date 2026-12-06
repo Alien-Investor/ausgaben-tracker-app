@@ -2,7 +2,7 @@
 
 Ein minimalistischer, **vollständig offline** laufender Ausgaben-Tracker, verpackt als
 native Android-App (Capacitor). Kein Konto, kein Server, kein Tracking — alle Daten
-bleiben **verschlüsselt auf deinem Gerät** und verlassen es nie.
+bleiben **verschlüsselt auf deinem Gerät** und verlassen es nur als Backup oder CSV, das du selbst exportierst.
 
 A minimal, fully **offline** personal expense tracker, packaged as a native Android app.
 No account, no server, no tracking — all data stays **encrypted on your device**.
@@ -21,8 +21,12 @@ No account, no server, no tracking — all data stays **encrypted on your device
 - **Schulden / Verbindlichkeiten** (seit v1.6): offene Zahlungen mit Betrag, Fälligkeit und
   Notiz notieren und abhaken, überfällige Posten rot markiert — auf Wunsch beim Abhaken
   direkt als Ausgabe buchen
-- **Verschlüsselter Tresor:** Master-Passwort, AES-256-GCM, Schlüssel via PBKDF2-SHA256
-  (600.000 Iterationen), Auto-Lock nach Inaktivität
+- **Verschlüsselter Tresor:** Master-Passwort, AES-256-GCM; seit v2.0 leitet Argon2id (64 MiB, 3 Durchgänge) einen
+  Schlüssel ab, der einen zufälligen Datenschlüssel verpackt (Tresore und Backups aus v1.13 und älter stellt die App selbst um).
+  Auto-Lock nach Inaktivität (Zeit im Hintergrund mit der Uhr seit dem Gerätestart gemessen), Fehlversuchs-Bremse
+- **Fingerabdruck-Entsperren** (seit v2.0, optional): Ein Zufallsschlüssel im Android-Keystore, freigegeben nur nach einem
+  starken Fingerabdruck, schließt den Datenschlüssel auf; nach einem Neustart (ab Werk), einem Passwortwechsel oder einem neuen
+  Fingerabdruck im System gilt wieder das Master-Passwort
 - **Backup:** verschlüsselter `.vault`-Export/-Import zum Geräte-Umzug — beim Import fragt die App
   nach dem Passwort des Backups und ersetzt die vorhandenen Daten erst, wenn es sich öffnen lässt.
   Sperrt die App, während die Dateiauswahl offen ist, geht die gewählte Datei nicht verloren: nach dem
@@ -39,7 +43,7 @@ No account, no server, no tracking — all data stays **encrypted on your device
   der Systemdialog unterlag nicht dem Screenshot-Schutz der App. Dazu **„Rückgängig“** nach dem Löschen einer Ausgabe
   (sechs Sekunden, Eintrag kommt unverändert zurück)
 
-Die App ist eine offline-only Web-App (HTML/JS, WebCrypto) in einem Capacitor-Wrapper —
+Die App ist eine offline-only Web-App (HTML/JS, WebCrypto, Argon2id als WebAssembly aus dem gebündelten hash-wasm) in einem Capacitor-Wrapper —
 keine externen Dependencies, keine Netzwerk-Calls.
 
 ## Install
@@ -93,9 +97,10 @@ und mit dem Doppelpunkt-Wert oben vergleichen.
 
 ## Sicherheit
 
-Alle Daten werden mit deinem Master-Passwort verschlüsselt (AES-256-GCM, PBKDF2-SHA256,
-600.000 Iterationen, native WebCrypto). Ohne das Passwort gibt es keinen Zugriff und
-keine Wiederherstellung — es wird nirgends gespeichert oder übertragen.
+Alle Daten werden mit einem zufälligen Datenschlüssel verschlüsselt (AES-256-GCM, WebCrypto); diesen verpackt ein Schlüssel,
+den Argon2id (64 MiB, 3 Durchgänge, hash-wasm 4.12.0, per Hash gepinnt) aus deinem Master-Passwort ableitet. Ohne das Passwort
+(oder den optionalen Fingerabdruck auf diesem Gerät) gibt es keinen Zugriff und keine Wiederherstellung — es wird nirgends
+gespeichert oder übertragen. Die App ist vom Cloud-Backup und von der Geräteübertragung des Systems ausgenommen.
 
 ## Build
 
@@ -111,7 +116,7 @@ node patch-hardening.mjs     # allowBackup=false, INTERNET raus, FLAG_SECURE, Au
 node patch-hardening.mjs --check android/app/build/intermediates/packaged_manifests/release/AndroidManifest.xml
 node patch-hardening.mjs --check-apk android/app/build/outputs/apk/release/app-release.apk   # Prüfung der FERTIGEN APK (seit v1.13)
 # Release-Signierung erfolgt mit einem privaten Keystore (nicht in diesem Repo). Ohne Signierkonfiguration
-# baut Gradle eine unsignierte APK; die Härtung (keine System-Berechtigung) ist unabhängig davon und prüfbar. --check-apk erwartet eine
+# baut Gradle eine unsignierte APK; die Härtung (keine Internet-Berechtigung, einzige System-Berechtigung Fingerabdruck) ist unabhängig davon und prüfbar. --check-apk erwartet eine
 # signierte APK (v1 + v2) und löscht sie bei einem Verstoß. Der private Build nutzt dafür gepinnte Werkzeug-Kopien (werkzeuge.sh).
 ```
 

@@ -17,7 +17,7 @@
 //                        FileProvider — bei Verstoß wird die APK gelöscht
 //   --check-sigblock / --check-fileprovider / --scan   Einzelprüfungen (Tests)
 // Die Prüfung läuft UNBEDINGT (Audit run-1 #13: vorher meldete das Skript Erfolg, sobald irgendetwas ersetzt wurde).
-import { readFileSync, writeFileSync, readdirSync, statSync, unlinkSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, statSync, unlinkSync, mkdtempSync, rmSync, existsSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { join, extname } from 'node:path';
@@ -27,6 +27,9 @@ import { tmpdir } from 'node:os';
 // gibt nichts frei) darf KEINE uses-permission im Manifest stehen. Eine Negativliste (nur INTERNET) sähe neue Einträge aus Plugin-AARs nicht.
 // Seit v2.0: USE_BIOMETRIC (Pflicht, normale Berechtigung, kein Netz, kein Dateizugriff) und das von androidx.biometric gemergte USE_FINGERPRINT,
 // das wir auf API ≤ 27 begrenzen (nur dort nutzt die Bibliothek FingerprintManager; Tresor Audit run-3 #7).
+// Datensicherungs-Regeln (v2.0, Audit run-3 #4): wortgleich Sachwert-Tresor bis auf den App-Namen — je fünf exclude in cloud-backup und device-transfer, kein include
+const RULES_XML = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Ausgaben-Tracker: nichts sichern — weder Cloud-Backup noch Geraet-zu-Geraet-Transfer (auch nicht verschluesselt). -->\n<data-extraction-rules>\n    <cloud-backup disableIfNoEncryptionCapabilities=\"true\">\n        <exclude domain=\"root\"/><exclude domain=\"file\"/><exclude domain=\"database\"/><exclude domain=\"sharedpref\"/><exclude domain=\"external\"/>\n    </cloud-backup>\n    <device-transfer>\n        <exclude domain=\"root\"/><exclude domain=\"file\"/><exclude domain=\"database\"/><exclude domain=\"sharedpref\"/><exclude domain=\"external\"/>\n    </device-transfer>\n</data-extraction-rules>\n";
+const RULE_DOMAINS = ['root', 'file', 'database', 'sharedpref', 'external'];
 const ALLOWED_PERMS = new Set(['org.alieninvestor.ausgaben.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION', 'android.permission.USE_BIOMETRIC', 'android.permission.USE_FINGERPRINT']);
 function assertManifest(m, label) {
   const perms = [...m.matchAll(/<uses-permission(?:-sdk-\d+)?\b[^>]*android:name="([^"]+)"/g)].map(x => x[1]);
@@ -38,6 +41,11 @@ function assertManifest(m, label) {
   if (!perms.includes('android.permission.USE_BIOMETRIC')) problems.push('USE_BIOMETRIC fehlt (Fingerabdruck-Entsperren wäre tot)');
   const fp = [...m.matchAll(/<uses-permission(?:-sdk-\d+)?\b[^>]*android\.permission\.USE_FINGERPRINT[^>]*>/g)].map(x => x[0]);
   if (fp.some(e => !/android:maxSdkVersion="27"/.test(e))) problems.push('USE_FINGERPRINT ohne maxSdkVersion="27"');
+  // v2.0 (Audit run-3 #3/#4): Datensicherungs-Regeln, nicht debuggable, genau eine Activity (MainActivity), kein activity-alias
+  if (!/android:dataExtractionRules="@xml\/data_extraction_rules"/.test(m)) problems.push('dataExtractionRules fehlen');
+  if (/android:debuggable\s*=\s*["']true["']/.test(m)) problems.push('debuggable=true');
+  const acts = [...m.matchAll(/<activity\b[^>]*>/g)].map(x => x[0]);
+  if (acts.length !== 1 || !/android:name="(org\.alieninvestor\.ausgaben)?\.MainActivity"/.test(acts[0]) || /<activity-alias\b/.test(m)) problems.push(`Activities: ${acts.length}, erwartet genau MainActivity ohne alias`);
   if (problems.length) {
     console.error(`FEHLER: Manifest-Härtung verletzt (${label}): ${problems.join(', ')} — Build abgebrochen!`);
     process.exit(1);
@@ -218,6 +226,87 @@ const BIO_DEX = [
   ['BOOT_COUNT', /const-string v[0-9]+, "boot_count"/]
 ];
 
+// ── v2.0 (Audit run-3 #3): Manifest, Datensicherungs-Regeln, Konfiguration, Plugin-Liste und Bytecode an der FERTIGEN APK ──
+// Manifest als Baum (aapt2): App-ID, nicht debuggable, genau EINE Activity = MainActivity mit dem einzigen MAIN/LAUNCHER, kein activity-alias,
+// dataExtractionRules aufgelöst und deren Inhalt = Zweitkopie (je fünf exclude in cloud-backup und device-transfer, kein include). Muster Sachwert-Tresor
+// build-apk.sh (Komponenten, debuggable, Regeln) — eine zweite Activity ohne FLAG_SECURE, ein umbenannter Launcher (MainActivity liefe nie) oder
+// debuggable (WebView-Debugging + Plugin-Logging samt Fingerabdruck-Geheimnis) fielen sonst nirgends auf.
+function manifestProblems(apk, aapt2) {
+  const run = args => execFileSync(aapt2, args, { encoding: 'utf8', maxBuffer: 1 << 30 });
+  const p = [], tree = aaptTree(run(['dump', 'xmltree', '--file', 'AndroidManifest.xml', apk]));
+  let man = null, app = null; const acts = [], aliases = [], mains = [], launchers = [];
+  walkTree(tree, n => {
+    if (n.tag === 'manifest') man = man || n;
+    if (n.tag === 'application') app = app || n;
+    if (n.tag === 'activity') acts.push(n);
+    if (n.tag === 'activity-alias') aliases.push(n);
+    if (n.tag === 'action' && aAttr(n, 'name') === 'android.intent.action.MAIN') mains.push(n);
+    if (n.tag === 'category' && aAttr(n, 'name') === 'android.intent.category.LAUNCHER') launchers.push(n);
+  });
+  if (!man || man.attrs.package !== 'org.alieninvestor.ausgaben') p.push(`App-ID ${man && man.attrs.package}`);
+  if (!app) return p.concat(['keine application']);
+  const dbg = aAttr(app, 'debuggable'); if (dbg !== undefined && !/^(false|0x0)$/.test(String(dbg))) p.push(`debuggable=${dbg}`);
+  const inAct = x => acts.length === 1 && (function has(n) { return n === x || n.children.some(has); })(acts[0]);
+  if (acts.length !== 1 || aAttr(acts[0], 'name') !== 'org.alieninvestor.ausgaben.MainActivity' || aliases.length) p.push(`Activities: ${acts.map(a => aAttr(a, 'name')).join(', ')}${aliases.length ? ' + activity-alias' : ''} (erwartet genau MainActivity)`);
+  if (mains.length !== 1 || launchers.length !== 1 || !inAct(mains[0]) || !inAct(launchers[0])) p.push('MAIN/LAUNCHER nicht genau einmal in MainActivity');
+  const rid = aAttr(app, 'dataExtractionRules');
+  if (!rid || !/^@0x[0-9a-f]{8}$/.test(rid)) return p.concat(['dataExtractionRules fehlen']);
+  const res = run(['dump', 'resources', apk]).split('\n');
+  const at = res.findIndex(l => new RegExp(`^\\s+resource ${rid.slice(1)} `).test(l));
+  const files = [];
+  for (let i = at + 1; at >= 0 && i < res.length && !/^\s+resource /.test(res[i]) && !/^\s*type /.test(res[i]); i++) { const c = res[i].match(/^\s+\(([^)]*)\) \(file\) (\S+)/); if (c) files.push(c); }
+  if (files.length !== 1 || files[0][1] !== '') return p.concat([`dataExtractionRules in ${files.length} Fassungen`]);
+  const doc = aaptTree(run(['dump', 'xmltree', '--file', files[0][2], apk]));
+  const root = doc.children.length === 1 ? doc.children[0] : null;
+  const sect = t => root && root.children.filter(c => c.tag === t);
+  const okSect = list => list && list.length === 1 && list[0].children.every(c => c.tag === 'exclude' && !c.children.length)
+    && JSON.stringify(list[0].children.map(c => c.attrs.domain).sort()) === JSON.stringify([...RULE_DOMAINS].sort());
+  if (!root || root.tag !== 'data-extraction-rules' || root.children.length !== 2 || !okSect(sect('cloud-backup')) || !okSect(sect('device-transfer'))) p.push('data-extraction-rules ≠ „nichts sichern“ (je fünf exclude, kein include)');
+  return p;
+}
+// Konfiguration und Plugin-Liste der FERTIGEN APK (Audit run-3 #3): die CLI kopiert apk/capacitor.config.json bei `cap sync` nach assets/ — kein anderer
+// Schritt prüfte sie; loggingBehavior "production" schriebe das 32-Byte-Geheimnis aus enroll nach logcat, webContentsDebuggingEnabled öffnete chrome://inspect.
+// Erlaubt ist GENAU der heutige Inhalt (Schlüsselmenge und Werte); die Plugin-Liste ist byte-genau gepinnt (nur Filesystem + Share; Biometric registriert
+// die MainActivity selbst).
+const PLUGINS_SHA = 'ab6f86fcdb7e92aa4c8449d50781c33e65f2e4ba2e92424385c25cda80be3b4f';
+function assetProblems(apk) {
+  const p = [], rd = name => { try { return execFileSync(UNZIP, ['-p', apk, name], { maxBuffer: 1 << 26 }); } catch (_) { return null; } };
+  const cfgRaw = rd('assets/capacitor.config.json');
+  let cfg = null; try { cfg = JSON.parse(String(cfgRaw)); } catch (_) { cfg = null; }
+  const want = { appId: 'org.alieninvestor.ausgaben', appName: 'Ausgaben-Tracker', webDir: 'www', android: { allowMixedContent: false }, cordova: { preferences: { DisableDeploy: 'true' } } };
+  const canon = o => JSON.stringify(o, (k, v) => (v && typeof v === 'object' && !Array.isArray(v)) ? Object.fromEntries(Object.keys(v).sort().map(x => [x, v[x]])) : v);
+  if (!cfg || canon(cfg) !== canon(want) || /\\u/.test(String(cfgRaw))) p.push('assets/capacitor.config.json ≠ erlaubter Inhalt (appId, appName, webDir, android.allowMixedContent=false, DisableDeploy)');
+  const plug = rd('assets/capacitor.plugins.json');
+  if (!plug || createHash('sha256').update(plug).digest('hex') !== PLUGINS_SHA) p.push('assets/capacitor.plugins.json ≠ geprüfte Liste (Filesystem + Share)');
+  return p;
+}
+// Bytecode-Pin (Audit run-3 #3, Muster Sachwert-Tresor PIN_APPMETH): SHA-256 über alle App-Klassen (org/alieninvestor/ausgaben, ohne R und BuildConfig) —
+// Klassenkopf, Felder, je Methode Name/Typ/Zugriff, Befehle ohne Dex-Indizes und die Catch-Tabellen; Zeilennummern und Variablen bleiben draußen.
+// Fängt jede semantische Änderung (fehlender Wegzeit-Stempel, FLAG_SECURE über LayoutParams entfernt, setUserAuthenticationRequired(false) …), auch
+// bei einer von Hand gebauten APK. Neu pinnen nur nach Review: node apk/patch-hardening.mjs --print-dexpin <apk>.
+const APP_DEX_SHA = 'c227bc4b339513099f527a20122155688401bc50c396eccb035b5f91d96843d1:7';
+function appDexSha(dump) {
+  const blocks = dump.split(/\n(?=\s*Class #\d+)/).filter(b => /Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\//.test(b))
+    .filter(b => !/Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\/(R|R\$[^']*|BuildConfig);'/.test(b));
+  const norm = b => { let skip = false; return b.split('\n').map(l => {
+    if (/^\s*(positions|locals)\s*:/.test(l)) { skip = true; return null; }          // Zeilennummern und Variablen: nicht semantisch
+    if (/^\s*(#\d+\s*:|catches\s*:|(Direct|Virtual) methods|source_file_idx)/.test(l)) skip = false;
+    if (skip || /^\s*source_file_idx/.test(l) || /^\s*Class #\d+/.test(l)) return null;   // Klassennummer hängt von fremden Klassen ab
+    const ins = l.match(/\|[0-9a-f]{4}: (.*)$/); if (ins) return 'I ' + ins[1].replace(/ \/\/ (method|field|string|type|call_site|proto)@[0-9a-f]+/g, '');
+    if (/^[0-9a-f]{6}:/.test(l)) return null;   // Kopfzeile mit Dateiadresse
+    return l.trim().replace(/^#\d+\s*:\s*\(in [^)]*\)/, '#');
+  }).filter(x => x !== null && x !== '').join('\n'); };
+  const parts = blocks.map(norm).sort();
+  return createHash('sha256').update(parts.join('\n=====\n'), 'utf8').digest('hex') + ':' + parts.length;
+}
+if (process.argv[2] === '--print-dexpin') {
+  const apk = process.argv[3], bt = toolDir(), tmp = mkdtempSync(join(tmpdir(), 'ausgaben-dex-'));
+  let all = '';
+  try { execFileSync(UNZIP, ['-q', '-o', apk, 'classes*.dex', '-d', tmp]); for (const f of readdirSync(tmp).filter(f => /^classes\d*\.dex$/.test(f))) all += execFileSync(`${bt}/dexdump`, ['-d', join(tmp, f)], { encoding: 'utf8', maxBuffer: 1 << 30 }) + '\n'; }
+  finally { rmSync(tmp, { recursive: true, force: true }); }
+  console.log(appDexSha(all)); process.exit(0);
+}
+
 // --check-apk <apk>: Prüfungen an der FERTIGEN APK, nicht an Zwischendateien (Audit run-2). Laufen in build-apk.sh UND in make-release.sh —
 // eine APK aus einem anderen Build-Weg (Gradle von Hand, Android Studio, nach `npm ci` ungepatcht) kommt so nicht raus. Bei einem Verstoß
 // wird die APK gelöscht; jeder Werkzeugfehler bricht ab.
@@ -241,12 +330,13 @@ if (process.argv[2] === '--check-apk') {
     if (!app || !/^(false|0x0)$/.test(String(aAttr(app, 'allowBackup')))) problems.push(`allowBackup nicht false (${app ? aAttr(app, 'allowBackup') : 'keine application'})`);
 
     const tmp = mkdtempSync(join(tmpdir(), 'ausgaben-dex-'));
-    let shareDex = '', mainDex = '', bioDex = '';
+    let shareDex = '', mainDex = '', bioDex = '', allDex = '';
     const outl = new Map();   // R8/D8-Hilfsklassen für API-Aufrufe über minSdk (z. B. Lcom/getcapacitor/Bridge$$ExternalSyntheticApiModelOutline0;)
     try {
       run(UNZIP, ['-q', '-o', apk, 'classes*.dex', '-d', tmp]);
       for (const f of readdirSync(tmp).filter(f => /^classes\d*\.dex$/.test(f))) {
-        for (const block of run(`${bt}/dexdump`, ['-d', join(tmp, f)]).split(/\n(?=Class #\d+)/)) {
+        const dump = run(`${bt}/dexdump`, ['-d', join(tmp, f)]); allDex += dump + '\n';
+        for (const block of dump.split(/\n(?=Class #\d+)/)) {
           if (/Class descriptor\s*:\s*'Lcom\/capacitorjs\/plugins\/share\//.test(block)) shareDex += block;
           if (/Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\/MainActivity;'/.test(block)) mainDex += block;
           if (/Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\/BiometricPlugin[;$]/.test(block)) bioDex += block;
@@ -274,6 +364,10 @@ if (process.argv[2] === '--check-apk') {
     if (!/A: name="DisableDeploy"[^\n]*\n\s+A: value="?true/.test(tree)) problems.push('DisableDeploy=true fehlt in der config.xml der APK');
 
     problems.push(...fileProviderProblems(apk, `${bt}/aapt2`));
+    problems.push(...manifestProblems(apk, `${bt}/aapt2`));
+    problems.push(...assetProblems(apk));
+    const dexSha = appDexSha(allDex);
+    if (dexSha !== APP_DEX_SHA) problems.push(`Bytecode der App-Klassen ≠ Pin (${dexSha}; nach einem Review mit --print-dexpin neu setzen)`);
   } catch (e) {
     console.error(`FEHLER: APK-Prüfung nicht durchführbar (${e.message.split('\n')[0]}) — abgebrochen.`);
     process.exit(1);
@@ -283,7 +377,7 @@ if (process.argv[2] === '--check-apk') {
     try { unlinkSync(apk); } catch (e) {}
     process.exit(1);
   }
-  console.log(`APK geprüft (${apk}): Berechtigungen ${perms.join(', ') || 'keine'}; allowBackup=false; MainActivity mit FLAG_SECURE + Autofill-Hebeln + Plugin-Registrierung + Wegzeit; BiometricPlugin; Share ohne Receiver/Rückruf; DisableDeploy gesetzt; FileProvider nur Documents/ + Cache; Signatur v1 + v2 ohne Zusatzblock.`);
+  console.log(`APK geprüft (${apk}): Berechtigungen ${perms.join(', ') || 'keine'}; allowBackup=false; nicht debuggable, genau MainActivity als Launcher, dataExtractionRules „nichts sichern“; Konfiguration und Plugin-Liste exakt; Bytecode der App-Klassen = Pin; MainActivity mit FLAG_SECURE + Autofill-Hebeln + Plugin-Registrierung + Wegzeit; BiometricPlugin; Share ohne Receiver/Rückruf; DisableDeploy gesetzt; FileProvider nur Documents/ + Cache; Signatur v1 + v2 ohne Zusatzblock.`);
   process.exit(0);
 }
 
@@ -294,6 +388,16 @@ let m = readFileSync(MANIFEST, 'utf8');
 const before = m;
 m = m.replace(/android:allowBackup="true"/g, 'android:allowBackup="false"');
 m = m.replace(INTERNET_RE, '');
+// v2.0 (Audit run-3 #4, Port Sachwert-Tresor/Alien Pass run-1 #10): allowBackup=false greift seit targetSdk 31 NICHT mehr für die Gerät-zu-Gerät-Übertragung
+// (IGNORE_ALLOW_BACKUP_IN_D2D) — ohne dataExtractionRules würden app_webview (localStorage-Tresor samt alter leveldb-Stände) und files/ (Fingerabdruck-Slot)
+// mitkopiert. Regeln: nichts sichern, weder Cloud-Backup noch Gerät-zu-Gerät; Inhalt unten gegen eine Zweitkopie geprüft, an der APK in --check-apk.
+const XML_DIR = 'android/app/src/main/res/xml';
+if (!existsSync(XML_DIR)) mkdirSync(XML_DIR, { recursive: true });
+writeFileSync(XML_DIR + '/data_extraction_rules.xml', RULES_XML);
+if (!/android:dataExtractionRules=/.test(m)) m = m.replace(/<application\b/, '<application android:dataExtractionRules="@xml/data_extraction_rules"');
+if (readFileSync(XML_DIR + '/data_extraction_rules.xml', 'utf8') !== RULES_XML || !/android:dataExtractionRules="@xml\/data_extraction_rules"/.test(m)) {
+  console.error('FEHLER: Datensicherungs-Regeln nicht gesetzt — Build abgebrochen!'); process.exit(1);
+}
 // v2.0: USE_BIOMETRIC für das Fingerabdruck-Entsperren; USE_FINGERPRINT bringt androidx.biometric ohne maxSdkVersion mit — per tools:node="replace" auf die
 // Variante bis API 27 ersetzt, so trägt die APK auf aktuellen Androids nur USE_BIOMETRIC (wie Sachwert-Tresor, Audit run-3 #7)
 if (!/android\.permission\.USE_BIOMETRIC/.test(m)) m = m.replace(/<\/manifest>\s*$/, '    <uses-permission android:name="android.permission.USE_BIOMETRIC" />\n</manifest>\n');
@@ -311,7 +415,7 @@ assertManifest(m, MANIFEST);
 const MAIN = 'android/app/src/main/java/org/alieninvestor/ausgaben/MainActivity.java';
 // SHA-256 der Java-Vorlagen (v2.0): Änderung an MAIN_SRC oder BIO_SRC = erst Review, dann hier neu pinnen (Prüfung unten, nach dem BiometricPlugin)
 const MAIN_SHA = '6e91cb8e6796d25c397ef91973dd01e36deea6b0479a5740e784aa312a8cacf8';
-const BIO_SHA = '4d91368a98f232bed91bb4ec5a10486486d2b2a17a4e8dc69bac47e0a3c0d03e';
+const BIO_SHA = '1fe79489441116838fc9dd1a7314aac34598f60cb5a003252bea396129c548c8';
 const MAIN_SRC = `package org.alieninvestor.ausgaben;
 
 import android.content.Intent;
@@ -636,7 +740,8 @@ public class BiometricPlugin extends Plugin {
         final byte[] ct; final Cipher c;
         try { ct = Base64.decode(st.getString("ct"), Base64.NO_WRAP); c = cipherFor(Cipher.DECRYPT_MODE, Base64.decode(st.getString("iv"), Base64.NO_WRAP)); }
         catch (KeyPermanentlyInvalidatedException e) { wipe(); call.reject("invalidated"); return; }
-        catch (Exception e) { wipe(); call.reject("error"); return; }
+        catch (IllegalStateException e) { wipe(); call.reject("none"); return; }   // Datei ohne Schlüssel (wie status())
+        catch (Exception e) { call.reject("error"); return; }   // vorübergehend (Keystore beschäftigt): Slot BEHALTEN, wie status() und JS-Regel N1 (Audit run-3 #6)
         final String boot = st.optString("boot", "");
         final String ad = keep ? boot + "|keep" : boot;
         prompt(call, c, cipher -> {
@@ -658,6 +763,10 @@ public class BiometricPlugin extends Plugin {
         final FragmentActivity act = getActivity();
         if (act == null) { if (wipeOnFail) wipe(); call.reject("error"); return; }
         act.runOnUiThread(() -> {
+            // Ausgaben-Tracker v2.0 (Audit run-3 #1): androidx.biometric 1.1.0 kehrt in authenticate() STILL zurück, wenn der FragmentManager schon
+            // gestoppt ist (isStateSaved = mStateSaved || mStopped) — kein Rückruf, der Aufruf in JS bliebe für immer offen. Dieselbe Bedingung am selben
+            // Objekt, im selben Thread und Durchlauf vorher prüfen und ehrlich mit "cancel" antworten. Querfund für Sachwert-Tresor, Alien Pass, Alien Notes.
+            if (act.isFinishing() || act.getSupportFragmentManager().isStateSaved()) { if (wipeOnFail) wipe(); call.reject("cancel"); return; }
             try {
                 BiometricPrompt.PromptInfo.Builder pb = new BiometricPrompt.PromptInfo.Builder()
                     .setTitle(call.getString("title", "Ausgaben-Tracker")).setNegativeButtonText(call.getString("negative", "Cancel"))
@@ -723,6 +832,10 @@ else console.log('BiometricPlugin bereits aktuell.');
   { const before = from => { const c = jbc.indexOf('"invalidated".equals(canaryState())', from), k = jbc.indexOf('!keep && !sameBoot(', from); return c > 0 && k > 0 && c < k; };
     need(before(jbc.indexOf('public void status(')) && before(jbc.indexOf('public void unlock(')), 'Kanarie vor dem Neustart-Zweig'); }
   need(/USE_FINGERPRINT"\s+android:maxSdkVersion="27"\s+tools:node="replace"/.test(readFileSync(MANIFEST, 'utf8')), 'USE_FINGERPRINT nur bis API 27 (tools:node="replace")');
+  // run-3 #1/#6: Lebenszyklus-Riegel VOR authenticate (genau einmal, im Rumpf von runOnUiThread), unlock() löscht nur bei fehlendem Schlüssel
+  { const g = jbc.indexOf('if (act.isFinishing() || act.getSupportFragmentManager().isStateSaved()) { if (wipeOnFail) wipe(); call.reject("cancel"); return; }');
+    need(n(jbc, /isStateSaved\(\)/g) === 1 && g > jbc.indexOf('act.runOnUiThread(() -> {') && g < jbc.indexOf('bp.authenticate('), 'Dialog nie nach onStop (isStateSaved vor authenticate)'); }
+  need(n(jbc, /catch \(Exception e\) \{ wipe\(\); call\.reject\("error"\)/g) === 0 && jbc.includes('catch (IllegalStateException e) { wipe(); call.reject("none"); return; }'), 'unlock(): vorübergehender Fehler löscht den Slot nicht');
   if (bad.length) { console.error('FEHLER: Java-Härtung unvollständig: ' + bad.join('; ') + ' — Build abgebrochen!'); process.exit(1); }
   console.log('MainActivity + BiometricPlugin geprüft (Pins, Registrierung, Wegzeit, Kanarie, keep, AAD, Bindung an starke Biometrie).');
 }

@@ -1225,6 +1225,7 @@ async function saveRestore() {
       closeModal('modal-restore');
       clearIdle();
       clearRendered();
+      bioGen++;   // ein laufendes Aktivieren gehört zum alten Passwort-Slot (run-3, Hinweis)
       const bioOff = bioAfterRestore();   // v2.0: Slot passt nicht zum Passwort-Slot des Backups → bewusst abschalten
       if (awaySince(h0) > AUTH_AWAY_MS) { lockApp(); showToast(I18N.t('toast.restoredLocked')); return; }
       enterApp();
@@ -1233,7 +1234,7 @@ async function saveRestore() {
       if (gen === restoreGen && e.message !== 'err.cancelled' && e.message !== 'err.locked') errEl.textContent = tErr(e);
       if (gen === restoreGen) { $('restore-pass').value = ''; maskPasswordFields(); }   // Fehlversuch: Eingabe nie stehen lassen (R2 A2) — nur die eigene, nie die einer neueren Wahl (R3 L3)
     } finally { btn.disabled = false; }
-  } finally { authBusy = false; }
+  } finally { authBusy = false; /(?:)/.exec(''); }   // RegExp-Statics: sanitizeVault lief schon, auch bei Abbrechen (run-3, Hinweis)
 }
 // preventDefault (Release-Audit R2 A1): ohne ihn landete der keypress auf dem eben fokussierten „Abbrechen“ der neuen Rückfrage und brach sie ab
 $('restore-pass').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveRestore(); } });
@@ -1278,7 +1279,9 @@ async function saveChangePass() {
   const oldPw = $('pass-old').value;
   const n1 = $('pass-new1').value;
   const n2 = $('pass-new2').value;
-  if (n1 !== n2) { showToast(I18N.t('toast.passMismatch'), true); return; }
+  if (!oldPw) { showToast(I18N.t('err.wrongCurrentPass'), true); return; }   // leer: nichts ableiten (run-3, Hinweis)
+  // auch hier nichts stehen lassen (Audit run-3 #8, Phase 6): das aktuelle Master-Passwort stünde sonst bis zum Verstecken lesbar im Feld
+  if (n1 !== n2) { ['pass-old', 'pass-new1', 'pass-new2'].forEach(id => { $(id).value = ''; }); maskPasswordFields(); showToast(I18N.t('toast.passMismatch'), true); return; }
   const btn = $('btn-pass-save');
   btn.disabled = true; saveChangePass._busy = true;
   try {
@@ -1287,7 +1290,12 @@ async function saveChangePass() {
     ['pass-old', 'pass-new1', 'pass-new2'].forEach(id => { $(id).value = ''; });
     showToast(I18N.t(hadBio ? 'toast.passChangedBio' : 'toast.passChanged'), false, hadBio ? { ms: 6000 } : undefined);
     if (unlocked()) renderBio();
-  } catch (e) { if (e.message !== 'err.locked') showToast(tErr(e), true); }
+  } catch (e) {
+    // Audit run-3 #7/#8: nie still scheitern, solange die App offen ist; Felder nie stehen lassen (das aktuelle Master-Passwort stand sonst nach
+    // „zu kurz“ geprüft im Feld, über das Verstecken hinweg, per Auge lesbar)
+    if (e.message !== 'err.locked') showToast(tErr(e), true); else if (unlocked()) showToast(I18N.t('err.passNotChanged'), true);
+    ['pass-old', 'pass-new1', 'pass-new2'].forEach(id => { $(id).value = ''; }); maskPasswordFields();
+  }
   finally { btn.disabled = false; saveChangePass._busy = false; /(?:)/.exec(''); }
 }
 
@@ -1475,9 +1483,13 @@ function loadLockState() {
     const o = JSON.parse(localStorage.getItem(LOCK_KEY) || 'null'), n = Date.now();
     if (o && Number.isInteger(o.f) && o.f > 0 && o.f < 100000) {
       failCount = Math.max(failCount, o.f);
-      if (Number.isFinite(o.u) && o.u > n) lockedUntil = Math.max(lockedUntil, Math.min(o.u, n + 30000));
+      if (Number.isFinite(o.u) && o.u > n) lockedUntil = Math.max(lockedUntil, o.u);
     }
   } catch (_) {}
+  // Kappen UND speichern (Audit run-3 #2): nur im RAM gekappt galt ein Eintrag weit in der Zukunft bei jedem Versuch neu als „30 s“ — nach einer
+  // Uhrverstellung blieb das Passwort bis zu diesem Datum gesperrt. Der Zähler f bleibt unberührt (kein Ablauf nach Zeit, Tresor run-5 #2).
+  const n = Date.now();
+  if (lockedUntil > n + 30000) { lockedUntil = n + 30000; saveLockState(); }
 }
 function noteFail() { failCount++; if (failCount >= 3) lockedUntil = Date.now() + Math.min(30, (failCount - 2) * 2) * 1000; saveLockState(); }
 function clearFails() { failCount = 0; lockedUntil = 0; saveLockState(); }
@@ -1488,7 +1500,9 @@ function waitMsg() { const now = Date.now(); return now < lockedUntil ? I18N.t('
 // Fingerabdruck macht ihn ungültig). Nach einem Neustart verweigert das Plugin den Keystore-Teil: Passwort-Pflicht, danach wird der Slot mit
 // frischem Zufall neu bewaffnet (außer der Slot wurde mit „auch nach Neustart“ angelegt). Ehrlich: Regel im Code, keine Krypto-Garantie.
 // Abweichungen vom Tresor: die Krypto steckt in local-api.js (session/fileHead/bioMaterial/unlockBio); Entsperren per Fingerabdruck und per Passwort
-// teilen sich authBusy (eins zur Zeit) statt zweier Riegel; „Jetzt sperren“ sind der Knopf in den Einstellungen UND das Schloss oben.
+// halten während des Dialogs NICHT authBusy (Audit run-3 #1, Regel aus Alien Pass run-3: ein hängender Fingerabdruck-Aufruf darf das Passwort und das
+// Wiederherstellen nie blockieren — androidx.biometric 1.1.0 meldet sich nach onStop nie zurück); „Jetzt sperren“ sind der Knopf in den Einstellungen
+// UND das Schloss oben.
 const AC = window.AusgabenCrypto;
 const BIO = (isNative && CAP.Plugins && CAP.Plugins.Biometric) ? CAP.Plugins.Biometric : null;   // Plugin aus patch-hardening.mjs; Web: kein Slot
 const BIO_KEY = 'ai-ausgaben-bio', BIO_REARM_KEY = 'ai-ausgaben-bio-rearm', BIO_HOLD_KEY = 'ai-ausgaben-bio-hold', BIO_ALERT_KEY = 'ai-ausgaben-bio-alert';   // Marker, keine Geheimnisse
@@ -1509,7 +1523,9 @@ function bioAlert() { try { return localStorage.getItem(BIO_ALERT_KEY) === '1'; 
 function setBioAlert(on) { try { if (on) localStorage.setItem(BIO_ALERT_KEY, '1'); else localStorage.removeItem(BIO_ALERT_KEY); } catch (_) {} renderBioAlert(); if (unlocked() && appReady) renderBio(); }
 function bioAlertOk() { setBioAlert(false); }
 function renderBioAlert() { const d = $('bio-alert-dash'); if (d) d.classList.toggle('hidden', !(unlocked() && bioAlert())); }
-function renderBioGate() { const b = $('bio-btn'); if (b) { b.classList.toggle('hidden', !bioArmed || bioHold()); b.disabled = authBusy; } }   // Riegel: Knopf verborgen
+// bioCall = Token des laufenden BIO.unlock (Audit run-3 #1): verfällt beim Verstecken und Sperren; authBusy nimmt doBio erst NACH dem Dialog (nur fürs Auspacken)
+let bioCall = null;
+function renderBioGate() { const b = $('bio-btn'); if (b) { b.classList.toggle('hidden', !bioArmed || bioHold()); b.disabled = authBusy || !!bioCall; } }   // Riegel: Knopf verborgen
 function bioErr(t) { const e = $('bio-err'); if (!e) return; e.textContent = t || ''; e.classList.toggle('hidden', !t); }
 // Slot verwerfen: JS-Blob + Marker immer, Keystore-Teil auf Wunsch (bei ungültigem Schlüssel hat das Plugin ihn schon selbst gelöscht).
 // native=true ruft disable() = Slot UND Kanarie weg — darum in den Neustart-Zweigen NIE bioDrop(true) (BIO-INVARIANTEN, JS-Regel).
@@ -1565,17 +1581,19 @@ async function bioArm(dekX, kdf, wrap, rearm, keep) {
 // Sperrbildschirm: Fingerabdruck → Keystore gibt den Zufallsschlüssel heraus → DEK auspacken (local-api) → gleicher Abschluss wie das Passwort.
 // Die Passwort-Bremse blockiert den Fingerabdruck nicht und zählt ihn nicht.
 async function doBio() {
-  if (authBusy || unlocked() || !BIO || !bioArmed || bioHold()) return;   // Riegel: Passwort-Pflicht
+  if (authBusy || bioCall || unlocked() || !BIO || !bioArmed || bioHold()) return;   // Riegel: Passwort-Pflicht
   const errEl = $('unlock-err'); errEl.textContent = '';
   let head; try { head = window.LocalDB.fileHead(); } catch (e) { errEl.textContent = tErr(e); return; }
   const blob = bioBlob(); if (!blob) { bioDrop(true); return; }
   // fremder/veränderter Passwort-Slot (ct, iv oder Kopf): nie übernehmen, Blob behalten (Wiederherstellen des passenden Backups heilt)
   if (!AC.bioWrapOk(blob, head.wrap, head.kdf)) { bioArmed = false; bioMismatch = true; renderBioGate(); bioMsg('bio.wrapMismatch'); return; }
-  const gen = bioGen, g0 = window.LocalDB.gen(); authBusy = true; renderBioGate(); let secret = null;
+  const gen = bioGen, g0 = window.LocalDB.gen(), tok = {}; bioCall = tok; renderBioGate(); let secret = null, mine = false;
   const t0 = Date.now();
   try {
     const r = await BIO.unlock({ title: I18N.t('bio.promptTitle'), subtitle: I18N.t('bio.promptUnlock'), negative: I18N.t('bio.usePass') });
     secret = AC.b64Bytes(r && r.secret); /(?:)/.exec('');   // b64Bytes prüft per Regex: das Keystore-Geheimnis stünde sonst in RegExp.input (Tresor v3.12)
+    if (bioCall !== tok || authBusy) return;   // verfallen (Hintergrund, Sperre) oder das Passwort läuft gerade: Ergebnis verwerfen, finally nullt
+    authBusy = true; mine = true; renderBioGate();   // erst jetzt: ein Vorgang zur Zeit nur fürs Auspacken
     if (!secret || secret.length !== 32) throw new Error('invalid');
     const h0 = awayMark();   // Wegzeit erst ab dem Fingerabdruck: ein lange offener Dialog ist kein Grund zu sperren, eine Ableitung im Hintergrund schon
     await window.LocalDB.unlockBio(blob, secret, g0);
@@ -1598,7 +1616,7 @@ async function doBio() {
     if (c === 'tampered') { bioDrop(false); setBioAlert(true); bioMsg('bio.tampered'); return; }
     if (c === 'invalidated') setBioAlert(true);                          // neuer Finger, während die App gesperrt im Hintergrund lag
     bioDrop(c !== 'invalidated' && c !== 'none'); bioMsg('bio.reset');   // ungültiger Schlüssel, alter/fremder Blob, Manipulation
-  } finally { authBusy = false; if (secret) secret.fill(0); renderBioGate(); }
+  } finally { if (mine) authBusy = false; if (bioCall === tok) bioCall = null; if (secret) secret.fill(0); renderBioGate(); /(?:)/.exec(''); }
 }
 // Nach bestandenem Passwort oder Fingerabdruck: Riegel gelöst, Auto-Prompt wieder erlaubt, Bremse zurück
 function afterGate() { bioMsg(''); bioAuto = true; setBioHold(false); clearFails(); }
@@ -1621,15 +1639,19 @@ async function bioEnable() {
     if (unlocked()) renderBio();
   }
 }
+// „vorhanden“ = bewaffnet ODER JS-Blob ODER Rearm-Marker (Audit run-3 #5): die Karte zeigt nie „aus“ samt fehlendem Deaktivieren-Knopf, solange ein
+// Slot den nächsten Sperrbildschirm öffnen könnte (Sensor kurz nicht verfügbar, passendes Backup zurückgespielt, Neu-Einrichtung gescheitert)
+function bioPresent() { return bioArmed || !!bioBlob() || bioMarker(); }
 async function bioDisable() {
-  if (!unlocked() || !bioArmed || !(await ask(I18N.t('confirm.bioDisable'), { ok: 'dlg.disable', danger: true }))) return;
-  if (!unlocked() || !bioArmed) return;
+  if (!unlocked() || !bioPresent() || !(await ask(I18N.t('confirm.bioDisable'), { ok: 'dlg.disable', danger: true }))) return;
+  if (!unlocked() || !bioPresent()) return;
   bioDrop(true); showToast(I18N.t('bio.off')); renderBio();
 }
 function renderBio() {
   const bc = $('bio-card'); if (!bc) return;
   bc.classList.toggle('hidden', !BIO);
-  $('bio-off').classList.toggle('hidden', bioArmed); $('bio-on').classList.toggle('hidden', !bioArmed);
+  const on = !!BIO && bioPresent();
+  $('bio-off').classList.toggle('hidden', on); $('bio-on').classList.toggle('hidden', !on);
   const ba = $('bio-alert'); ba.textContent = bioAlert() ? I18N.t('bio.alert') : ''; ba.classList.toggle('hidden', !bioAlert());
   // zwei fertige Texte statt eines zusammengesetzten: beide tragen data-i18n, applyStatic übersetzt sie, hier wird nur umgeschaltet
   $('bio-on-text').classList.toggle('hidden', bioKeep); $('bio-on-text-keep').classList.toggle('hidden', !bioKeep);
@@ -1737,7 +1759,8 @@ const AUTH_AWAY_MS = 60000;
 // Fehlversuch, beim Sperren, nach einer Wiederherstellung und beim Wechsel in den Hintergrund. Sonst zeigte das Auge ein getipptes
 // Master-Passwort, oder ein Tipp auf „Entsperren“ öffnete die App ohne Eingabe.
 function clearGateInputs() {
-  ['unlock-pass', 'setup-pass1', 'setup-pass2', 'bio-pass'].forEach(id => { const el = $(id); if (el) el.value = ''; });   // bio-pass: Master-Passwort zur Bestätigung (v2.0)
+  // bio-pass: Master-Passwort zur Bestätigung (v2.0); pass-*: Passwortwechsel (Audit run-3 #8, wie Sachwert-Tresor GATE_IDS)
+  ['unlock-pass', 'setup-pass1', 'setup-pass2', 'bio-pass', 'pass-old', 'pass-new1', 'pass-new2'].forEach(id => { const el = $(id); if (el) el.value = ''; });
   $('unlock-err').textContent = ''; $('setup-err').textContent = '';
   maskPasswordFields();
 }
@@ -1773,6 +1796,7 @@ async function doUnlock() {
   loadLockState();   // Stand eines anderen Tabs übernehmen
   const wait = waitMsg();
   if (wait) { $('unlock-pass').value = ''; maskPasswordFields(); errEl.textContent = wait; return; }   // Bremse VOR jeder Ableitung (v2.0)
+  if (!$('unlock-pass').value) { errEl.textContent = I18N.t('err.required'); return; }   // leer: nichts ableiten, kein Fehlversuch (run-3, Hinweis)
   const btn = $('unlock-btn');
   btn.disabled = true; btn.textContent = I18N.t(window.LocalDB.isLegacy() ? 'busy.migrating' : 'auth.unlocking'); authBusy = true; renderBioGate();   // Fingerabdruck-Knopf solange aus
   const t0 = Date.now();   // Klickzeit für die Frist des zurückgestellten Imports (Ableitung dauert am Handy Sekunden)
@@ -1838,7 +1862,7 @@ function showTabSilent(name) {
 function lockApp() {
   if (curRead) { const r = curRead.reader; curRead = null; try { r.abort(); } catch (_) { /* schon fertig */ } }   // nie im gesperrten Zustand fertig lesen
   window.LocalDB.lock();
-  bioGen++; bioRearmDek = null; bioArmed = false; bioNeedsRearm = false; bioMismatch = false;   // laufende Fingerabdruck-Vorgänge verfallen (Generation)
+  bioGen++; bioRearmDek = null; bioArmed = false; bioNeedsRearm = false; bioMismatch = false; bioCall = null;   // laufende Fingerabdruck-Vorgänge verfallen (Generation, Token)
   clearIdle();
   clearRendered();
   /(?:)/.exec('');   // RegExp.input/lastMatch hielten den zuletzt geprüften entschlüsselten Text (Notiz, Suchbegriff) — Audit run-2, wie Sachwert-Tresor v3.10.1
@@ -1899,7 +1923,8 @@ document.addEventListener('visibilitychange', () => {
   const now = Date.now();
   // Sperrfelder und das Backup-Passwort nie über eine Abwesenheit retten (F1, Release-Audit R2 A2: das Backup-Passwort ist oft ein altes
   // Master-Passwort). saveRestore hat das Passwort vor seiner Ableitung schon gelesen; der Datei-Picker versteckt die App vor dem Modal.
-  if (document.hidden) { hiddenAt = now; hideStart = now; clearGateInputs(); $('restore-pass').value = ''; return; }
+  // Ein offener Fingerabdruck-Dialog überlebt den Hintergrund nie (das System bricht ab; androidx 1.1.0 zeigt nach onStop gar keinen): Token verwerfen (run-3 #1)
+  if (document.hidden) { hiddenAt = now; hideStart = now; clearGateInputs(); $('restore-pass').value = ''; if (bioCall) { bioCall = null; renderBioGate(); } return; }
   if (hideStart) { const d = now - hideStart; hiddenTotal += d < 0 ? 1e9 : d; hideStart = 0; }   // Uhr zurück = unbekannt = lang
   const away = hiddenAt ? now - hiddenAt : 0; hiddenAt = 0;
   if (!window.LocalDB.isUnlocked()) {
