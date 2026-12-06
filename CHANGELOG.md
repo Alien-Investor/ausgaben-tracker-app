@@ -10,10 +10,10 @@ Version 2.0 oder neuer;** Version 1.13 meldet bei ihnen „neuere Version“.
 
 - **Argon2id statt PBKDF2.** Aus dem Master-Passwort leitet Argon2id (64 MiB Speicher, 3 Durchgänge) einen Schlüssel ab, der einen
   zufälligen Datenschlüssel verpackt. Argon2id braucht für jeden Rateversuch viel Speicher und bremst so das Durchprobieren eines
-  gestohlenen Backups auf Grafikkarten deutlich stärker als die bisherige Ableitung. Ein Passwortwechsel erneuert auch den Datenschlüssel.
-  Nach der Umstellung empfiehlt der Backup-Tab ein frisches Backup im neuen Format.
+  gestohlenen Backups auf Grafikkarten stärker als die bisherige Ableitung. Ein Passwortwechsel erneuert auch den Datenschlüssel.
+  Nach der Umstellung empfiehlt der Tab „Export“ ein frisches Backup im neuen Format.
 - **Fingerabdruck-Entsperren (optional, Einstellungen).** Wie in Alien Pass und Sachwert-Tresor: Ein Zufallsschlüssel im
-  Android-Keystore, freigegeben nur nach einem starken Fingerabdruck, schließt den Datenschlüssel auf; nichts davon gelangt in Backups.
+  Android-Keystore, freigegeben nur nach starker Biometrie (Fingerabdruck), schließt den Datenschlüssel auf; nichts davon gelangt in Backups.
   Das Master-Passwort bleibt der eigentliche Schutz: Es wird nach jedem Neustart des Handys verlangt (abwählbar beim Aktivieren), nach
   einem Passwortwechsel und sobald im System ein neuer Fingerabdruck eingerichtet wird — dann warnt die App dauerhaft, bis du es liest.
   „Jetzt sperren“ und das Schloss oben verlangen beim nächsten Entsperren bewusst das Passwort.

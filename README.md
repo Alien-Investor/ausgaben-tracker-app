@@ -24,8 +24,8 @@ No account, no server, no tracking — all data stays **encrypted on your device
 - **Verschlüsselter Tresor:** Master-Passwort, AES-256-GCM; seit v2.0 leitet Argon2id (64 MiB, 3 Durchgänge) einen
   Schlüssel ab, der einen zufälligen Datenschlüssel verpackt (Tresore und Backups aus v1.13 und älter stellt die App selbst um).
   Auto-Lock nach Inaktivität (Zeit im Hintergrund mit der Uhr seit dem Gerätestart gemessen), Fehlversuchs-Bremse
-- **Fingerabdruck-Entsperren** (seit v2.0, optional): Ein Zufallsschlüssel im Android-Keystore, freigegeben nur nach einem
-  starken Fingerabdruck, schließt den Datenschlüssel auf; nach einem Neustart (ab Werk), einem Passwortwechsel oder einem neuen
+- **Fingerabdruck-Entsperren** (seit v2.0, optional): Ein Zufallsschlüssel im Android-Keystore, freigegeben nur nach starker
+  Biometrie (Fingerabdruck), schließt den Datenschlüssel auf; nach einem Neustart (ab Werk), einem Passwortwechsel oder einem neuen
   Fingerabdruck im System gilt wieder das Master-Passwort
 - **Backup:** verschlüsselter `.vault`-Export/-Import zum Geräte-Umzug — beim Import fragt die App
   nach dem Passwort des Backups und ersetzt die vorhandenen Daten erst, wenn es sich öffnen lässt.
@@ -44,7 +44,7 @@ No account, no server, no tracking — all data stays **encrypted on your device
   (sechs Sekunden, Eintrag kommt unverändert zurück)
 
 Die App ist eine offline-only Web-App (HTML/JS, WebCrypto, Argon2id als WebAssembly aus dem gebündelten hash-wasm) in einem Capacitor-Wrapper —
-keine externen Dependencies, keine Netzwerk-Calls.
+nichts wird nachgeladen, keine Netzwerk-Calls.
 
 ## Install
 
@@ -111,7 +111,8 @@ npx cap add android          # einmalig
 ./build-www.sh               # kopiert ../public nach www/ und setzt die Versionsanzeige aus VERSION
 npx cap sync android
 node patch-hardening.mjs     # allowBackup=false, INTERNET raus, FLAG_SECURE, Autofill-Ausschluss, Teilen-Modul ohne Empfänger,
-                             # Dateifreigabe eng, keine Abhängigkeitsliste im Signaturblock — bricht ab, wenn etwas fehlt
+                             # Dateifreigabe eng, keine Abhängigkeitsliste im Signaturblock; seit v2.0 USE_BIOMETRIC (+ USE_FINGERPRINT
+                             # bis Android 8.1), dataExtractionRules, Fingerabdruck-Plugin, uhrfeste Wegzeit — bricht ab, wenn etwas fehlt
 ( cd android && ./gradlew assembleRelease --no-daemon )
 node patch-hardening.mjs --check android/app/build/intermediates/packaged_manifests/release/AndroidManifest.xml
 node patch-hardening.mjs --check-apk android/app/build/outputs/apk/release/app-release.apk   # Prüfung der FERTIGEN APK (seit v1.13)
@@ -126,10 +127,10 @@ node patch-hardening.mjs --check-apk android/app/build/outputs/apk/release/app-r
 Sicherheits-Audits: v1.5 (internes Audit), **v1.7 run-1 (13.09.2026, internes Audit)** mit dem security-audit-Skill —
 13 Funde, alle vor dem Release behoben; Nachbesserung zu Fund 6 in **v1.7.1**. **v1.7.2** behebt einen Querfund aus dem Review des
 Sachwert-Tresors: Passwortwechsel und gleichzeitiges Speichern; **v1.9** ersetzt die Android-Systemdialoge durch eigene Rückfragen,
-weil der Systemdialog nicht unter dem Screenshot-Schutz (FLAG_SECURE) lag; **v1.10** nimmt die WebView vom Android-Autofill-Framework aus, damit ein fremder Passwort-Manager als Autofill-Dienst die Passphrase-Felder nicht sieht und nicht anbieten kann, sie zu speichern; **v1.13 run-2 (05.12.2026, internes Audit)**: ein mittlerer Fund (Fixkosten-Fortsetzen schrieb vergangene Monate um), sechs niedrige und vier Hinweise; zehn davon im Release behoben, bei einem (Uhr zurückgestellt) ist der Changelog-Satz korrigiert und die uhrunabhängige Messung folgt in einem späteren Release (Details im `CHANGELOG.md`);
+weil der Systemdialog nicht unter dem Screenshot-Schutz (FLAG_SECURE) lag; **v1.10** nimmt die WebView vom Android-Autofill-Framework aus, damit ein fremder Passwort-Manager als Autofill-Dienst die Passphrase-Felder nicht sieht und nicht anbieten kann, sie zu speichern; **v1.13 run-2 (05.12.2026, internes Audit)**: ein mittlerer Fund (Fixkosten-Fortsetzen schrieb vergangene Monate um), sechs niedrige und vier Hinweise; zehn davon im Release behoben, bei einem (Uhr zurückgestellt) ist der Changelog-Satz korrigiert und die uhrunabhängige Messung kam mit v2.0 (Details im `CHANGELOG.md`);
 **v2.0 run-3 (06.12.2026, internes Audit samt zweiter Meinung durch andere Modelle und vier Prüfrunden)**: sechs niedrige Funde und drei Hinweise
 im Release-Kandidaten, in den Nachprüfungen weitere zur Prüfung der fertigen APK (darunter ein kritischer: das Werkzeug `unzip` las präparierte
-Eintragsnamen anders als Android) und zum Fingerabdruck-Ablauf; alle vor dem Release behoben.
+Eintragsnamen anders als Android) und zum Fingerabdruck-Ablauf; alle vor dem Release behoben oder als bekannte Grenze dokumentiert.
 
 ## Lizenz
 

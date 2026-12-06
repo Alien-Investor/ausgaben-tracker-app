@@ -13,7 +13,7 @@ match: '.*\.apk$'
 name: Ausgaben-Tracker
 pubkey: npub1cnlymdm5jz8eayycwynhze4s2zh9n0y04atce8ahxl5qfkptplls0s40hp
 
-summary: Minimal, offline-first, encrypted personal expense tracker — no account, no server.
+summary: Minimal, fully offline, encrypted personal expense tracker — no account, no server.
 
 description: |
   A minimal, fully offline personal expense tracker. No account, no server, no tracking
@@ -23,7 +23,7 @@ description: |
   - No INTERNET permission — the OS blocks any direct network access (since v1.5). The only system permission is the one for
     the fingerprint sensor (USE_BIOMETRIC; USE_FINGERPRINT up to Android 8.1), since v2.0; the manifest also lists the app's own
     signature permission that AndroidX adds automatically — it grants nothing
-  - Optional fingerprint unlock (v2.0): a random key in the Android Keystore, released only after a strong fingerprint, unlocks
+  - Optional fingerprint unlock (v2.0): a random key in the Android Keystore, released only after strong biometric authentication (fingerprint), unlocks
     the data key; the master password is required again after a restart (by default), a password change or a newly enrolled
     fingerprint (with a persistent warning). Nothing of it goes into backups
   - FLAG_SECURE: no screenshots, no screen recording, no preview in recents (v1.5)
