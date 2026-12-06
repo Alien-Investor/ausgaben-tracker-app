@@ -65,6 +65,11 @@ umgekehrt.
   „Jan–<laufender Monat>“ statt „Bis heute“.
 - **Korrektur zu v1.12:** Die Sperre nach einem Zurückstellen der Uhr greift nur, wenn die Uhr vor den Zeitpunkt zurückgestellt wird, an dem
   die App in den Hintergrund ging. Eine von der Uhr unabhängige Messung folgt in einem späteren Release.
+- **Nachtrag (06.12.2026):** Das Teilen-Modul hat in v1.13 auch seinen Rückruf verloren: Andere Apps können seitdem nicht mehr mitlesen,
+  welches Teilen-Ziel du wählst. Fixkosten, die schon vor v1.13 in einem späteren Monat fortgesetzt wurden, haben ihre Pause damals verloren; ihre
+  pausierten Monate zählen weiter mit, auch in beiden CSV-Exporten. Die App kann diese Pause nicht wiederherstellen. Wer die pausierten
+  Monate herausnehmen will, setzt bei so einem Posten „Seit“ auf einen Tag im Monat des Fortsetzens; die Monate davor zählt der Posten dann gar
+  nicht mehr.
 
 ## v1.12 — 2026-11-07
 
