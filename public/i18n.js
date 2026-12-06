@@ -131,7 +131,7 @@ window.I18N = (function () {
       // Handbuch
       'help.btn': 'Handbuch', 'help.title': 'Handbuch', 'help.closeX': 'Schließen ✕',
       // v2.0: Argon2id, Umstellung, Fehlversuchs-Bremse, Fingerabdruck (Wortlaut Sachwert-Tresor v3.12, Passphrase → Master-Passwort)
-      'err.wait': 'Zu viele Fehlversuche — bitte {s} s warten.',
+      'err.wait': 'Zu viele Fehlversuche — bitte {s}\u00a0s warten.',
       'err.kdfFailed': 'Die Schlüsselableitung (Argon2id) ist gescheitert — vermutlich reicht der Speicher nicht. An den Daten wurde nichts verändert.',
       'err.noArgon2': 'Die Verschlüsselung (Argon2id) lässt sich hier nicht starten. An den Daten wurde nichts verändert.',
       'err.fileBody': 'Der Inhalt der Datei ist beschädigt oder wurde verändert (am Passwort liegt es nicht). An den Daten wurde nichts verändert.',
@@ -301,7 +301,7 @@ window.I18N = (function () {
       // Manual
       'help.btn': 'Manual', 'help.title': 'Manual', 'help.closeX': 'Close ✕',
       // v2.0: Argon2id, conversion, failed-attempt brake, fingerprint (wording of Sachwert-Tresor v3.12, passphrase → master password)
-      'err.wait': 'Too many failed attempts — please wait {s} s.',
+      'err.wait': 'Too many failed attempts — please wait {s}\u00a0s.',
       'err.kdfFailed': 'Key derivation (Argon2id) failed — probably not enough memory. Nothing in the data was changed.',
       'err.noArgon2': 'The encryption (Argon2id) cannot start here. Nothing in the data was changed.',
       'err.fileBody': 'The file content is damaged or has been altered (the password is not the problem). Nothing in the data was changed.',

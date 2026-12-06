@@ -55,6 +55,8 @@ body::after{content:'';position:fixed;inset:0;background:repeating-linear-gradie
 .help-btn{position:absolute;top:0;right:0;width:36px;height:36px;border:1px solid var(--neon-mid);border-radius:50%;background:var(--neon-dim);color:var(--neon);font-family:'Orbitron',sans-serif;font-weight:700;font-size:1.05rem;cursor:pointer;z-index:5;display:flex;align-items:center;justify-content:center;}
 .lock-btn{position:absolute;top:0;right:44px;width:36px;height:36px;border:1px solid var(--neon-mid);border-radius:50%;background:var(--neon-dim);color:var(--neon);cursor:pointer;z-index:5;display:flex;align-items:center;justify-content:center;}
 .lock-btn .icon{width:1rem;height:1rem;}
+#bio-btn .icon{width:1.7em;height:1.7em;}   /* Fingerabdruck-Knopf (v2.0): Symbol gut erkennbar, Text daneben zentriert */
+#bio-btn span{text-align:left;}
 body.locked .lock-btn{display:none;}
 .lang-btn{position:absolute;top:0;left:0;height:36px;padding:0 10px;border:1px solid var(--neon-mid);border-radius:18px;background:var(--neon-dim);color:var(--neon);font-family:'Orbitron',sans-serif;font-weight:700;font-size:.7rem;letter-spacing:1px;cursor:pointer;z-index:5;}
 .lang-btn:hover,.help-btn:hover,.lock-btn:hover{box-shadow:0 0 12px rgba(0,255,204,.45);}

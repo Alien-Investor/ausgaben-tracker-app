@@ -118,12 +118,18 @@ node patch-hardening.mjs --check-apk android/app/build/outputs/apk/release/app-r
 # Release-Signierung erfolgt mit einem privaten Keystore (nicht in diesem Repo). Ohne Signierkonfiguration
 # baut Gradle eine unsignierte APK; die Härtung (keine Internet-Berechtigung, einzige System-Berechtigung Fingerabdruck) ist unabhängig davon und prüfbar. --check-apk erwartet eine
 # signierte APK (v1 + v2) und löscht sie bei einem Verstoß. Der private Build nutzt dafür gepinnte Werkzeug-Kopien (werkzeuge.sh).
+# Seit v2.0 pinnt --check-apk den INHALT jedes Eintrags außerhalb von assets/public/, das ganze Manifest und den App-Bytecode und liest die APK
+# mit einem eigenen ZIP-Leser (wie Android, nicht über unzip). Ein Build mit anderem Werkzeug- oder Abhängigkeitsstand weicht deshalb ab;
+# `node patch-hardening.mjs --print-pins <apk>` zeigt Eintrag für Eintrag, was sich unterscheidet.
 ```
 
 Sicherheits-Audits: v1.5 (internes Audit), **v1.7 run-1 (13.09.2026, internes Audit)** mit dem security-audit-Skill —
 13 Funde, alle vor dem Release behoben; Nachbesserung zu Fund 6 in **v1.7.1**. **v1.7.2** behebt einen Querfund aus dem Review des
 Sachwert-Tresors: Passwortwechsel und gleichzeitiges Speichern; **v1.9** ersetzt die Android-Systemdialoge durch eigene Rückfragen,
-weil der Systemdialog nicht unter dem Screenshot-Schutz (FLAG_SECURE) lag; **v1.10** nimmt die WebView vom Android-Autofill-Framework aus, damit ein fremder Passwort-Manager als Autofill-Dienst die Passphrase-Felder nicht sieht und nicht anbieten kann, sie zu speichern; **v1.13 run-2 (05.12.2026, internes Audit)**: ein mittlerer Fund (Fixkosten-Fortsetzen schrieb vergangene Monate um), sechs niedrige und vier Hinweise; zehn davon im Release behoben, bei einem (Uhr zurückgestellt) ist der Changelog-Satz korrigiert und die uhrunabhängige Messung folgt in einem späteren Release (Details im `CHANGELOG.md`).
+weil der Systemdialog nicht unter dem Screenshot-Schutz (FLAG_SECURE) lag; **v1.10** nimmt die WebView vom Android-Autofill-Framework aus, damit ein fremder Passwort-Manager als Autofill-Dienst die Passphrase-Felder nicht sieht und nicht anbieten kann, sie zu speichern; **v1.13 run-2 (05.12.2026, internes Audit)**: ein mittlerer Fund (Fixkosten-Fortsetzen schrieb vergangene Monate um), sechs niedrige und vier Hinweise; zehn davon im Release behoben, bei einem (Uhr zurückgestellt) ist der Changelog-Satz korrigiert und die uhrunabhängige Messung folgt in einem späteren Release (Details im `CHANGELOG.md`);
+**v2.0 run-3 (06.12.2026, internes Audit samt zweiter Meinung durch andere Modelle und vier Prüfrunden)**: sechs niedrige Funde und drei Hinweise
+im Release-Kandidaten, in den Nachprüfungen weitere zur Prüfung der fertigen APK (darunter ein kritischer: das Werkzeug `unzip` las präparierte
+Eintragsnamen anders als Android) und zum Fingerabdruck-Ablauf; alle vor dem Release behoben.
 
 ## Lizenz
 

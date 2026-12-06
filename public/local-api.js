@@ -152,7 +152,8 @@
   const isWrongPass = e => !!e && e.name === 'OperationError';
   const newKdf = () => ({ m: C.KDF_DEFAULT.m, t: C.KDF_DEFAULT.t, p: C.KDF_DEFAULT.p, salt: C.rand(16) });
   async function needArgon() { if (!(await C.argonCheck())) throw new Error('err.noArgon2'); }
-  async function kekFor(password, kdf) { try { return await C.deriveKek(C.passBytes(password), kdf); } catch (e) { throw kdfErr(e); } }
+  // leeres Passwort nie ableiten (Runde 2 F2): an jedem API-Weg dieselbe Meldung „Pflichtfelder fehlen“ statt „Argon2 fehlgeschlagen“
+  async function kekFor(password, kdf) { if (!password) throw new Error('err.required'); try { return await C.deriveKek(C.passBytes(password), kdf); } catch (e) { throw kdfErr(e); } }
   // Inhalt nach gelungenem Entschlüsseln: ein Objekt; die Listen, falls vorhanden, als Listen — sonst „Inhalt beschädigt“ (Tresor a-H1).
   function checkContent(v) {
     if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('err.fileBody');
@@ -165,6 +166,7 @@
   // nur zum Neu-Bewaffnen des Fingerabdruck-Slots nach einem Neustart (app.js lässt ihn danach fallen).
   async function openText(raw, password, wantX) {
     let f; try { f = C.parseFile(raw); } catch (e) { throw fileErr(e); }
+    if (!password) throw new Error('err.required');   // Runde 2 F2: auch im Alt-Zweig
     if (f.legacy) {
       // Lesepfad Alt-Format — nie entfernen: alte .vault-Backups und nicht umgestellte Tresore hängen daran.
       const key = await C.deriveKey(password, f.salt);
@@ -341,6 +343,7 @@
 
   async function changePassword(oldPw, newPw) {
     if (!isUnlocked()) throw new Error('err.locked');
+    if (!oldPw) throw new Error('err.required');   // Runde 2 F2
     await needArgon();
     // 1) aktuelles Passwort gegen den Slot der laufenden Sitzung prüfen (echtes Auspacken, kein Vergleich)
     const old = { DEK, KDF, WRAP };
@@ -386,6 +389,7 @@
   // fallen lassen) samt Kopf der Sitzung. Der Sitzungs-DEK bleibt nicht extrahierbar. err.wrongCurrentPass / err.kdfFailed / err.locked.
   async function bioMaterial(password) {
     if (!isUnlocked()) throw new Error('err.locked');
+    if (!password) throw new Error('err.required');   // Runde 2 F2
     await needArgon();
     const vault = VAULT, kdf = KDF, wrap = WRAP;
     let dekX;

@@ -17,8 +17,9 @@
 //                        FileProvider — bei Verstoß wird die APK gelöscht
 //   --check-sigblock / --check-fileprovider / --scan   Einzelprüfungen (Tests)
 // Die Prüfung läuft UNBEDINGT (Audit run-1 #13: vorher meldete das Skript Erfolg, sobald irgendetwas ersetzt wurde).
-import { readFileSync, writeFileSync, readdirSync, statSync, unlinkSync, mkdtempSync, rmSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, statSync, unlinkSync, mkdtempSync, rmSync, existsSync, mkdirSync, lstatSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { inflateRawSync, crc32 } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { join, extname } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -31,7 +32,9 @@ import { tmpdir } from 'node:os';
 const RULES_XML = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Ausgaben-Tracker: nichts sichern — weder Cloud-Backup noch Geraet-zu-Geraet-Transfer (auch nicht verschluesselt). -->\n<data-extraction-rules>\n    <cloud-backup disableIfNoEncryptionCapabilities=\"true\">\n        <exclude domain=\"root\"/><exclude domain=\"file\"/><exclude domain=\"database\"/><exclude domain=\"sharedpref\"/><exclude domain=\"external\"/>\n    </cloud-backup>\n    <device-transfer>\n        <exclude domain=\"root\"/><exclude domain=\"file\"/><exclude domain=\"database\"/><exclude domain=\"sharedpref\"/><exclude domain=\"external\"/>\n    </device-transfer>\n</data-extraction-rules>\n";
 const RULE_DOMAINS = ['root', 'file', 'database', 'sharedpref', 'external'];
 const ALLOWED_PERMS = new Set(['org.alieninvestor.ausgaben.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION', 'android.permission.USE_BIOMETRIC', 'android.permission.USE_FINGERPRINT']);
+const noComments = x => x.replace(/<!--[\s\S]*?-->/g, '');   // Runde 2 B11: ein Kommentar mit <activity bzw. dataExtractionRules zählt nicht
 function assertManifest(m, label) {
+  m = noComments(m);
   const perms = [...m.matchAll(/<uses-permission(?:-sdk-\d+)?\b[^>]*android:name="([^"]+)"/g)].map(x => x[1]);
   const extra = perms.filter(n => !ALLOWED_PERMS.has(n));
   const problems = [];
@@ -114,7 +117,15 @@ function aaptTree(out) {
 }
 function walkTree(node, fn) { fn(node); node.children.forEach(c => walkTree(c, fn)); }
 const ANDROID = 'http://schemas.android.com/apk/res/android:';
-const aAttr = (node, name) => Object.entries(node.attrs).find(([k]) => k.startsWith(ANDROID + name + '('))?.[1];
+// Runde 2 B6: Attribute nach Ressourcen-ID, nicht nach Namen — die Plattform liest die ID; ein umgebogener Eintrag der Resource-Map zeigte sonst unter
+// dem Namen „allowBackup“ einen anderen Wert bzw. „debuggable“ unter fremdem Namen. Mehr als ein Treffer für dieselbe ID = Abbruch.
+const ATTR_ID = { name: '0x01010003', resource: '0x01010025', debuggable: '0x0101000f', allowBackup: '0x01010280', dataExtractionRules: '0x0101063e' };
+const aAttr = (node, name) => {
+  const id = ATTR_ID[name]; if (!id) throw new Error(`Attribut ${name} ohne hinterlegte ID`);
+  const hit = Object.entries(node.attrs).filter(([k]) => k.startsWith(ANDROID) && k.endsWith(`(${id})`));
+  if (hit.length > 1) throw new Error(`Attribut-ID ${id} mehrfach an <${node.tag}>`);
+  return hit.length ? hit[0][1] : undefined;
+};
 function fileProviderProblems(apk, aapt2) {
   const run = args => execFileSync(aapt2, args, { encoding: 'utf8', maxBuffer: 1 << 30 });
   const isPathsMeta = c => c.tag === 'meta-data' && aAttr(c, 'name') === 'android.support.FILE_PROVIDER_PATHS';
@@ -148,9 +159,70 @@ function fileProviderProblems(apk, aapt2) {
   return got.join(' ') === 'cache-path:. external-path:Documents/' ? [] : [`FileProvider-Pfade nicht eng gefasst (${got.join(' ') || 'leer'})`];
 }
 // Prüfwerkzeuge: build-apk.sh/make-release.sh setzen AUS_WZ auf den Ordner der gepinnten Kopien (apk/werkzeuge.sh) und rufen dieses Skript
-// mit `env -i` auf; ohne AUS_WZ (Tests von Hand) gilt das SDK. unzip immer aus /usr/bin (Querfund 11).
+// mit `env -i` auf; ohne AUS_WZ (Tests von Hand) gilt das SDK.
 const toolDir = () => process.env.AUS_WZ || `${process.env.ANDROID_HOME || process.env.HOME + '/Android/sdk'}/build-tools/34.0.0`;
-const UNZIP = '/usr/bin/unzip';
+
+// Eigener ZIP-Leser (Release-Audit run-3 Runde 3, KRITISCH): Info-ZIP unzip (Debian, UNICODE_SUPPORT) nimmt beim Auflisten, Entpacken und bei Mustern
+// den UTF-8-Namen aus dem Zusatzfeld 0x7075, Android/libziparchive, aapt2 und apksigner den Rohnamen — eine präparierte APK zeigte der Endkontrolle
+// das Original-classes.dex, dem Gerät eines ohne FLAG_SECURE. Die Endkontrolle liest darum das Central Directory selbst (Rohnamen wie Android) und
+// lehnt alles ab, worin sich Leser unterscheiden können: Zusatzfelder oder Kommentare im Central Directory, Local-Header-Name/Methode ≠ CD,
+// Verschlüsselung, andere Methoden als 0/8, ZIP64/mehrteilig, Namen außerhalb von [A-Za-z0-9._-/] bzw. mit //, ./, ../, führendem /, doppelte Namen,
+// Datei und Ordner gleichen Namens, Inhalt mit falscher Länge oder CRC. Inhalt entpackt node selbst (inflateRaw), unzip kommt nicht mehr vor.
+// Runde 4: Ordner-Einträge (könnten Daten tragen, die keine Prüfung sieht, Capacitor liefert sie aus), Flags außer Bit 11 bzw. CD ≠ Local Header (Data
+// Descriptor u. a.), Local-Header-CRC/Größen ≠ CD, Deflate-Strom, der nicht genau csz Bytes verbraucht (das Gerät bricht bei Restdaten ab, node nicht),
+// und jedes Layout außer „lückenlos in CD-Reihenfolge ab 0, Ende = Beginn des Signing Blocks“ (sonst läge ein Eintrag außerhalb der v2-Prüfsumme).
+// Die echte APK erfüllt das alles (gemessen 06.12.2026: 522 Einträge, Flags 0, 0 Ordner, 0 Lücken).
+function readZip(apk) {
+  const b = readFileSync(apk), e = b.length - 22, bad = m => { throw new Error(`ZIP-Aufbau: ${m}`); };
+  if (e < 0 || b.readUInt32LE(e) !== 0x06054b50 || b.readUInt16LE(e + 20) !== 0) bad('EOCD nicht am Dateiende');
+  const n = b.readUInt16LE(e + 10), cdSize = b.readUInt32LE(e + 12), cdOff = b.readUInt32LE(e + 16);
+  if (b.readUInt16LE(e + 4) || b.readUInt16LE(e + 6) || b.readUInt16LE(e + 8) !== n || n === 0xffff || cdOff === 0xffffffff) bad('mehrteilig/ZIP64');
+  if (cdOff + cdSize !== e) bad('Central Directory endet nicht an der EOCD');
+  let dataEnd = cdOff;   // Ende der Einträge = Beginn des Signing Blocks (falls vorhanden), sonst des Central Directory
+  if (cdOff >= 32 && b.toString('latin1', cdOff - 16, cdOff) === 'APK Sig Block 42') {
+    const sz = Number(b.readBigUInt64LE(cdOff - 24)); dataEnd = cdOff - sz - 8;
+    if (dataEnd < 0 || Number(b.readBigUInt64LE(dataEnd)) !== sz) bad('Kopf des Signing Blocks');
+  }
+  const entries = [], seen = new Set();
+  let p = cdOff, next = 0;
+  for (let i = 0; i < n; i++) {
+    if (p + 46 > e || b.readUInt32LE(p) !== 0x02014b50) bad(`Central-Directory-Eintrag ${i}`);
+    const flags = b.readUInt16LE(p + 8), meth = b.readUInt16LE(p + 10), crc = b.readUInt32LE(p + 16), csz = b.readUInt32LE(p + 20), usz = b.readUInt32LE(p + 24);
+    const nl = b.readUInt16LE(p + 28), xl = b.readUInt16LE(p + 30), cl = b.readUInt16LE(p + 32), lho = b.readUInt32LE(p + 42);
+    const name = b.toString('latin1', p + 46, p + 46 + nl);
+    if (xl || cl) bad(`Zusatzfeld/Kommentar im Central Directory (${name})`);
+    if (flags & ~0x0800) bad(`Flags ${flags} (${name}; verschlüsselt, Data Descriptor …)`);   // nur Bit 11 (UTF-8-Name) erlaubt — Namen sind ohnehin ASCII
+    if (meth !== 0 && meth !== 8) bad(`Methode ${meth} (${name})`);
+    if (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(name) || /(^|\/)\.{1,2}(\/|$)/.test(name)) bad(`Eintragsname nicht eindeutig lesbar oder Ordner-Eintrag (${JSON.stringify(name)})`);
+    const key = name.replace(/\/$/, '');
+    if (seen.has(key)) bad(`Eintragsname doppelt (${name})`);
+    seen.add(key);
+    if (lho + 30 > cdOff || b.readUInt32LE(lho) !== 0x04034b50) bad(`Local Header (${name})`);
+    const lnl = b.readUInt16LE(lho + 26), lxl = b.readUInt16LE(lho + 28), start = lho + 30 + lnl + lxl;
+    if (b.toString('latin1', lho + 30, lho + 30 + lnl) !== name || b.readUInt16LE(lho + 8) !== meth || b.readUInt16LE(lho + 6) !== flags
+      || b.readUInt32LE(lho + 14) !== crc || b.readUInt32LE(lho + 18) !== csz || b.readUInt32LE(lho + 22) !== usz) bad(`Local Header ≠ Central Directory (${name})`);
+    if (lho !== next) bad(`Eintrag nicht lückenlos in CD-Reihenfolge (${name})`);
+    next = start + csz;
+    if (next > dataEnd) bad(`Daten im Signing Block oder Central Directory (${name})`);
+    entries.push({ name, dir: name.endsWith('/'), meth, crc, csz, usz, start });
+    p += 46 + nl;
+  }
+  if (p !== cdOff + cdSize) bad('Länge des Central Directory');
+  if (next !== dataEnd) bad('Lücke zwischen dem letzten Eintrag und dem Signing Block');
+  const cache = new Map();
+  const data = en => {
+    if (cache.has(en)) return cache.get(en);
+    const raw = b.subarray(en.start, en.start + en.csz);
+    let out = raw;
+    if (en.meth === 8) { const r = inflateRawSync(raw, { info: true }); out = r.buffer;
+      if (r.engine.bytesWritten !== en.csz) throw new Error(`ZIP-Aufbau: Deflate-Strom von ${en.name} verbraucht nicht genau ${en.csz} Bytes`); }
+    if (out.length !== en.usz || (crc32(out) >>> 0) !== en.crc) throw new Error(`ZIP-Aufbau: Inhalt von ${en.name} (Länge/CRC)`);
+    cache.set(en, out); return out;
+  };
+  for (const en of entries) data(en);   // JEDEN Eintrag sofort prüfen (Länge, CRC, Deflate-Verbrauch), nicht erst beim Lesen
+  const files = entries;   // Ordner-Einträge lehnt die Namensregel ab (Runde 4)
+  return { names: entries.map(x => x.name), files, get: name => { const f = files.find(x => x.name === name); return f ? data(f) : null; }, data };
+}
 
 // Signing Block der APK (Querfund 13 aus Alien Notes run-13 H-1): IDs der Paare in Dateireihenfolge, null = kein Block.
 function sigBlockIds(apk) {
@@ -174,11 +246,11 @@ function sigBlockIds(apk) {
   return ids;
 }
 // Signatur: genau v1 (CERT.SF/CERT.RSA/MANIFEST.MF) + v2, im Signing Block nur v2 (+ Füllung 0x42726577), kein Eintragsname doppelt
-function signatureProblems(apk) {
+function signatureProblems(apk, zip) {
   const problems = [];
   const ids = sigBlockIds(apk), got = ids ? ids.join(' ') : 'kein';
   if (got !== '7109871a' && got !== '7109871a 42726577') problems.push(`Signing Block nicht genau v2 (+ Füllung): ${got}${/504b4453/.test(got) ? ' — DEPENDENCY_INFO (dependenciesInfo nicht abgeschaltet)' : ''}`);
-  const names = execFileSync(UNZIP, ['-Z1', apk], { encoding: 'utf8', maxBuffer: 1 << 30 }).split('\n').filter(Boolean);
+  const names = zip.names;
   const seen = new Set(), dup = new Set();
   for (const n of names) (seen.has(n) ? dup : seen).add(n);
   if (dup.size) problems.push(`doppelte Eintragsnamen: ${[...dup].slice(0, 3).join(', ')}`);
@@ -188,7 +260,7 @@ function signatureProblems(apk) {
 }
 if (process.argv[2] === '--check-sigblock') {
   let p;
-  try { p = signatureProblems(process.argv[3]); } catch (e) { p = [`APK-Aufbau nicht wie erwartet (${e.message})`]; }
+  try { p = signatureProblems(process.argv[3], readZip(process.argv[3])); } catch (e) { p = [`APK-Aufbau nicht wie erwartet (${e.message})`]; }
   console.log(p.length ? 'FEHLER: ' + p.join('; ') : 'Signatur: nur v1 + v2 (Signing Block ohne Zusatzblock), keine doppelten Einträge.');
   process.exit(p.length ? 1 : 0);
 }
@@ -259,7 +331,7 @@ function manifestProblems(apk, aapt2) {
   const doc = aaptTree(run(['dump', 'xmltree', '--file', files[0][2], apk]));
   const root = doc.children.length === 1 ? doc.children[0] : null;
   const sect = t => root && root.children.filter(c => c.tag === t);
-  const okSect = list => list && list.length === 1 && list[0].children.every(c => c.tag === 'exclude' && !c.children.length)
+  const okSect = list => list && list.length === 1 && list[0].children.every(c => c.tag === 'exclude' && !c.children.length && Object.keys(c.attrs).join(',') === 'domain')   // Runde 2 B4: kein path
     && JSON.stringify(list[0].children.map(c => c.attrs.domain).sort()) === JSON.stringify([...RULE_DOMAINS].sort());
   if (!root || root.tag !== 'data-extraction-rules' || root.children.length !== 2 || !okSect(sect('cloud-backup')) || !okSect(sect('device-transfer'))) p.push('data-extraction-rules ≠ „nichts sichern“ (je fünf exclude, kein include)');
   return p;
@@ -269,8 +341,8 @@ function manifestProblems(apk, aapt2) {
 // Erlaubt ist GENAU der heutige Inhalt (Schlüsselmenge und Werte); die Plugin-Liste ist byte-genau gepinnt (nur Filesystem + Share; Biometric registriert
 // die MainActivity selbst).
 const PLUGINS_SHA = 'ab6f86fcdb7e92aa4c8449d50781c33e65f2e4ba2e92424385c25cda80be3b4f';
-function assetProblems(apk) {
-  const p = [], rd = name => { try { return execFileSync(UNZIP, ['-p', apk, name], { maxBuffer: 1 << 26 }); } catch (_) { return null; } };
+function assetProblems(zip) {
+  const p = [], rd = name => zip.get(name);
   const cfgRaw = rd('assets/capacitor.config.json');
   let cfg = null; try { cfg = JSON.parse(String(cfgRaw)); } catch (_) { cfg = null; }
   const want = { appId: 'org.alieninvestor.ausgaben', appName: 'Ausgaben-Tracker', webDir: 'www', android: { allowMixedContent: false }, cordova: { preferences: { DisableDeploy: 'true' } } };
@@ -285,26 +357,112 @@ function assetProblems(apk) {
 // Fängt jede semantische Änderung (fehlender Wegzeit-Stempel, FLAG_SECURE über LayoutParams entfernt, setUserAuthenticationRequired(false) …), auch
 // bei einer von Hand gebauten APK. Neu pinnen nur nach Review: node apk/patch-hardening.mjs --print-dexpin <apk>.
 const APP_DEX_SHA = 'c227bc4b339513099f527a20122155688401bc50c396eccb035b5f91d96843d1:7';
-function appDexSha(dump) {
-  const blocks = dump.split(/\n(?=\s*Class #\d+)/).filter(b => /Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\//.test(b))
-    .filter(b => !/Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\/(R|R\$[^']*|BuildConfig);'/.test(b));
+// Klassen EINES dexdump-Laufs (eine dex-Datei): der Kopf vor „Class #0“ fällt weg (Runde 2 B9: sonst hing der Kopf der nächsten dex-Datei samt
+// Prüfsumme an der letzten Klasse); der Deskriptor kommt nur aus der Zeile direkt unter „Class #N“ (Runde 2 B1: eine Zeichenkette
+// „Class descriptor : '…/R;'“ im Code schloss eine Mutanten-Klasse vom Pin aus — dexdump escaped Strings, keine Zeile beginnt so).
+function dexClasses(dump) {
+  return dump.split(/\n(?=Class #\d+\s)/).slice(1).map(block => {
+    const d = block.match(/^Class #\d+[^\n]*\n {2}Class descriptor {2}: '([^'\n]+)'\n/);
+    if (!d) throw new Error('dexdump: Klasse ohne Deskriptor-Zeile');
+    return { desc: d[1], block };
+  });
+}
+// dumps = je dex-Datei ein dexdump -d. Gleicher Deskriptor in zwei dex-Dateien (Runde 2 B1: zur Laufzeit gewinnt eine — welche, entscheidet nicht
+// der Pin) ergibt einen Wert, der nie dem Pin gleicht.
+function appDexParts(dumps) {
+  const all = dumps.flatMap(dexClasses), seen = new Set();
+  for (const c of all) { if (seen.has(c.desc)) return { dup: c.desc, parts: [] }; seen.add(c.desc); }
   const norm = b => { let skip = false; return b.split('\n').map(l => {
     if (/^\s*(positions|locals)\s*:/.test(l)) { skip = true; return null; }          // Zeilennummern und Variablen: nicht semantisch
     if (/^\s*(#\d+\s*:|catches\s*:|(Direct|Virtual) methods|source_file_idx)/.test(l)) skip = false;
-    if (skip || /^\s*source_file_idx/.test(l) || /^\s*Class #\d+/.test(l)) return null;   // Klassennummer hängt von fremden Klassen ab
+    if (skip || /^\s*source_file_idx/.test(l) || /^\s*Class #\d+/.test(l) || /^(Processing|Opened) '/.test(l)) return null;   // Klassennummer hängt von fremden Klassen ab
     const ins = l.match(/\|[0-9a-f]{4}: (.*)$/); if (ins) return 'I ' + ins[1].replace(/ \/\/ (method|field|string|type|call_site|proto)@[0-9a-f]+/g, '');
     if (/^[0-9a-f]{6}:/.test(l)) return null;   // Kopfzeile mit Dateiadresse
     return l.trim().replace(/^#\d+\s*:\s*\(in [^)]*\)/, '#');
   }).filter(x => x !== null && x !== '').join('\n'); };
-  const parts = blocks.map(norm).sort();
-  return createHash('sha256').update(parts.join('\n=====\n'), 'utf8').digest('hex') + ':' + parts.length;
+  const parts = all.filter(c => c.desc.startsWith('Lorg/alieninvestor/ausgaben/') && !/^Lorg\/alieninvestor\/ausgaben\/(R|R\$.*|BuildConfig);$/.test(c.desc))
+    .map(c => ({ desc: c.desc, text: norm(c.block) }));
+  return { dup: null, parts };
 }
-if (process.argv[2] === '--print-dexpin') {
-  const apk = process.argv[3], bt = toolDir(), tmp = mkdtempSync(join(tmpdir(), 'ausgaben-dex-'));
-  let all = '';
-  try { execFileSync(UNZIP, ['-q', '-o', apk, 'classes*.dex', '-d', tmp]); for (const f of readdirSync(tmp).filter(f => /^classes\d*\.dex$/.test(f))) all += execFileSync(`${bt}/dexdump`, ['-d', join(tmp, f)], { encoding: 'utf8', maxBuffer: 1 << 30 }) + '\n'; }
+function appDexSha(dumps) {
+  const { dup, parts } = appDexParts(dumps);
+  if (dup) return `Klasse doppelt (${dup})`;
+  const t = parts.map(x => x.text).sort();
+  return createHash('sha256').update(t.join('\n=====\n'), 'utf8').digest('hex') + ':' + t.length;
+}
+
+// Inhalts-Pins der fertigen APK (Release-Audit run-3 Runde 2 B1–B6, Muster Sachwert-Tresor PIN_EINTRAEGE/PIN_MANIFEST/CAP_ASSETS): jeder Eintrag außerhalb
+// von assets/public/ (dex, Ressourcen samt data_extraction_rules, resources.arsc, assets/native-bridge.js, Konfiguration, Plugin-Liste, dexopt, Kotlin- und
+// META-INF-Dateien) plus die beiden eingespritzten Cordova-Dateien unter assets/public/ — nach Inhalt; ohne AndroidManifest.xml (Version) und die drei
+// Signaturdateien. Das Manifest als ganzer aapt2-Baum mit maskiertem versionCode/versionName (die Version prüft wz_version gegen VERSION).
+// Das Frontend (assets/public/) prüft make-release.sh in beide Richtungen gegen den Tag. Neu pinnen nur nach Review:
+// node apk/patch-hardening.mjs --print-pins <apk> > apk/apk-pins.txt; git diff apk/apk-pins.txt zeigt, welcher Eintrag sich geändert hat.
+const ENTRIES_SHA = '39124b1c3090c8bb2fc19f80572073eaaea4193edf3b86167f4eb597baddfb24:504';
+const MANIFEST_SHA = '7b5145f9aaf61d17b93434e7e13426e0c7d3aa1d8b6794626ff5ba2879ac5f78';
+const SIG_FILES = ['META-INF/CERT.RSA', 'META-INF/CERT.SF', 'META-INF/MANIFEST.MF'];
+const CORDOVA = ['assets/public/cordova.js', 'assets/public/cordova_plugins.js'];
+function entryLines(zip) {   // doppelte oder mehrdeutige Namen hat readZip schon abgelehnt
+  return zip.files.filter(f => f.name !== 'AndroidManifest.xml' && !SIG_FILES.includes(f.name) && (!f.name.startsWith('assets/public/') || CORDOVA.includes(f.name)))
+    .sort((a, b) => a.name < b.name ? -1 : 1).map(f => `${createHash('sha256').update(zip.data(f)).digest('hex')}  ${f.name}`);
+}
+const entriesSha = lines => lines ? createHash('sha256').update(lines.join('\n'), 'utf8').digest('hex') + ':' + lines.length : 'doppelte Eintragsnamen';
+// Jede Zeile des aapt2-Baums streng nach Grammatik (Runde 3, Prüfer #4): aapt2 gibt Zeilenumbrüche in Attribut-Strings roh aus — ein String hätte sonst
+// folgende Attribute oder Kind-Elemente „vorspielen“ können, während die Plattform sie nicht sieht. Gequotete Werte müssen ihrem Raw-Teil gleichen.
+const MAN_LINE = [/^ *N: [a-z]+=http:\/\/schemas\.android\.com\/apk\/res\/android( \(line=\d+\))?$/, /^ *E: [a-z][a-z-]* \(line=\d+\)$/,
+  /^ *A: [A-Za-z][A-Za-z0-9:\/._-]*(\(0x[0-9a-f]{8}\))?=(?:"([^"\x00-\x1f]*)" \(Raw: "\2"\)|[^\s"]+)$/];
+const manifestMasked = (apk, aapt2) => [execFileSync(aapt2, ['dump', 'xmltree', '--file', 'AndroidManifest.xml', apk], { encoding: 'utf8', maxBuffer: 1 << 30 })]
+  .map(t => { const bad = t.split('\n').filter(l => l && !MAN_LINE.some(r => r.test(l))); return bad.length ? `UNGÜLTIGE ZEILE: ${JSON.stringify(bad[0])}\n${t}` : t; })[0]
+  .replace(/^(\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:versionCode\(0x0101021b\)=).*$/m, '$1VC')
+  .replace(/^(\s*A: http:\/\/schemas\.android\.com\/apk\/res\/android:versionName\(0x0101021c\)=).*$/m, '$1VN');
+const sha = t => createHash('sha256').update(t, 'utf8').digest('hex');
+function dexDumps(zip, bt) {   // jede dex-Datei der Wurzel (Android lädt classes.dex, classes2.dex …), aus dem eigenen Leser
+  const tmp = mkdtempSync(join(tmpdir(), 'ausgaben-dex-')), dumps = [];
+  try { for (const f of zip.files.filter(f => /^classes\d*\.dex$/.test(f.name)).sort((a, b) => a.name < b.name ? -1 : 1)) {
+      const out = join(tmp, f.name); writeFileSync(out, zip.data(f));
+      dumps.push(execFileSync(`${bt}/dexdump`, ['-d', out], { encoding: 'utf8', maxBuffer: 1 << 30 })); } }
   finally { rmSync(tmp, { recursive: true, force: true }); }
-  console.log(appDexSha(all)); process.exit(0);
+  return dumps;
+}
+if (process.argv[2] === '--print-dexpin') { console.log(appDexSha(dexDumps(readZip(process.argv[3]), toolDir()))); process.exit(0); }
+// Review-Ausgabe aller Pins (Runde 2 B10): Werte zum Einsetzen, darunter die Listen (Einträge, Manifest, je App-Klasse ein Hash) für den git-Diff.
+if (process.argv[2] === '--print-pins') {
+  const apk = process.argv[3], bt = toolDir(), zip = readZip(apk), lines = entryLines(zip), man = manifestMasked(apk, `${bt}/aapt2`), dumps = dexDumps(zip, bt);
+  const { parts } = appDexParts(dumps);
+  console.log(`ENTRIES_SHA = '${entriesSha(lines)}'\nMANIFEST_SHA = '${sha(man)}'\nAPP_DEX_SHA = '${appDexSha(dumps)}'`);
+  console.log('\n--- Einträge (sha256  Name) ---\n' + (lines || ['doppelte Eintragsnamen']).join('\n'));
+  console.log('\n--- App-Klassen (sha256 der normalisierten Klasse  Deskriptor) ---\n' + parts.map(x => `${sha(x.text)}  ${x.desc}`).sort((a, b) => a.slice(66) < b.slice(66) ? -1 : 1).join('\n'));
+  console.log('\n--- Manifest (aapt2 xmltree, Version maskiert) ---\n' + man);
+  process.exit(0);
+}
+
+// --check-www <apk> < liste: Frontend der APK = Liste („sha256  relativer/pfad“ je Zeile, wie sha256sum) in BEIDE Richtungen, außer den zwei Dateien,
+// die `cap sync` hinzufügt (die pinnt ENTRIES_SHA). build-apk.sh schickt die Hashes von www/ direkt nach build-www.sh — vor dem ersten npm-Code —, damit
+// auch die APK für den Gerätetest kein fremdes Frontend trägt (Runde 3, Prüfer #2); make-release.sh schickt die Hashes von public/ im Tag.
+// Gelesen mit dem eigenen ZIP-Leser (Rohnamen wie Android). Bei Abweichung wird die APK gelöscht.
+if (process.argv[2] === '--check-www') {
+  const apk = process.argv[3], want = new Map(), problems = [];
+  for (const l of readFileSync(0, 'utf8').split('\n').filter(Boolean)) {
+    const m = l.match(/^([0-9a-f]{64}) [ *]([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)$/);
+    if (!m || /(^|\/)\.{1,2}(\/|$)/.test(m[2])) { problems.push(`Listenzeile unlesbar: ${JSON.stringify(l.slice(0, 120))}`); continue; }
+    want.set('assets/public/' + m[2], m[1]);
+  }
+  if (want.size < 6) problems.push(`Liste zu kurz (${want.size} Dateien)`);
+  let zip = null; try { zip = readZip(apk); } catch (e) { problems.push(e.message); }
+  if (zip) {
+    const have = zip.files.filter(f => f.name.startsWith('assets/public/') && !CORDOVA.includes(f.name));
+    for (const f of have) {
+      if (!want.has(f.name)) { problems.push(`zusätzlich in der APK: ${f.name}`); continue; }
+      if (createHash('sha256').update(zip.data(f)).digest('hex') !== want.get(f.name)) problems.push(`abweichend: ${f.name}`);
+    }
+    for (const n of want.keys()) if (!have.some(f => f.name === n)) problems.push(`fehlt in der APK: ${n}`);
+  }
+  if (problems.length) {
+    console.error(`FEHLER: Frontend der APK ≠ geprüfter Stand (${apk}): ${problems.slice(0, 8).join('; ')}${problems.length > 8 ? ` … (${problems.length})` : ''} — APK gelöscht!`);
+    try { unlinkSync(apk); } catch (_) {}
+    process.exit(1);
+  }
+  console.log(`Frontend geprüft: ${want.size} Dateien byte-gleich in assets/public/, keine zusätzlichen (außer cordova.js, cordova_plugins.js).`);
+  process.exit(0);
 }
 
 // --check-apk <apk>: Prüfungen an der FERTIGEN APK, nicht an Zwischendateien (Audit run-2). Laufen in build-apk.sh UND in make-release.sh —
@@ -315,9 +473,13 @@ if (process.argv[2] === '--check-apk') {
   const bt = toolDir();
   const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 30 });
   const problems = [];
-  let perms = [];
+  let perms = [], zip;
+  // ZIP-Aufbau zuerst (Runde 3): was der eigene Leser ablehnt, ist kein Werkzeugfehler, sondern eine verdächtige APK → löschen
+  try { zip = readZip(apk); } catch (e) {
+    console.error(`FEHLER: APK-Prüfung (${apk}): ${e.message} — APK gelöscht!`); try { unlinkSync(apk); } catch (_) {} process.exit(1);
+  }
   try {
-    problems.push(...signatureProblems(apk));
+    problems.push(...signatureProblems(apk, zip));
     const out = run(`${bt}/aapt2`, ['dump', 'permissions', apk]);
     perms = [...out.matchAll(/^uses-permission(?:-sdk-23)?: name='([^']+)'/gm)].map(x => x[1]);
     const extra = perms.filter(n => !ALLOWED_PERMS.has(n));
@@ -329,22 +491,15 @@ if (process.argv[2] === '--check-apk') {
     walkTree(aaptTree(run(`${bt}/aapt2`, ['dump', 'xmltree', '--file', 'AndroidManifest.xml', apk])), n => { if (n.tag === 'application') app = app || n; });
     if (!app || !/^(false|0x0)$/.test(String(aAttr(app, 'allowBackup')))) problems.push(`allowBackup nicht false (${app ? aAttr(app, 'allowBackup') : 'keine application'})`);
 
-    const tmp = mkdtempSync(join(tmpdir(), 'ausgaben-dex-'));
-    let shareDex = '', mainDex = '', bioDex = '', allDex = '';
+    let shareDex = '', mainDex = '', bioDex = '';
     const outl = new Map();   // R8/D8-Hilfsklassen für API-Aufrufe über minSdk (z. B. Lcom/getcapacitor/Bridge$$ExternalSyntheticApiModelOutline0;)
-    try {
-      run(UNZIP, ['-q', '-o', apk, 'classes*.dex', '-d', tmp]);
-      for (const f of readdirSync(tmp).filter(f => /^classes\d*\.dex$/.test(f))) {
-        const dump = run(`${bt}/dexdump`, ['-d', join(tmp, f)]); allDex += dump + '\n';
-        for (const block of dump.split(/\n(?=Class #\d+)/)) {
-          if (/Class descriptor\s*:\s*'Lcom\/capacitorjs\/plugins\/share\//.test(block)) shareDex += block;
-          if (/Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\/MainActivity;'/.test(block)) mainDex += block;
-          if (/Class descriptor\s*:\s*'Lorg\/alieninvestor\/ausgaben\/BiometricPlugin[;$]/.test(block)) bioDex += block;
-          const od = block.match(/Class descriptor\s*:\s*'(L[^']*ExternalSyntheticApiModelOutline[0-9]*;)'/);
-          if (od) outl.set(od[1], (outl.get(od[1]) || '') + block);
-        }
-      }
-    } finally { rmSync(tmp, { recursive: true, force: true }); }
+    const dumps = dexDumps(zip, bt);
+    for (const { desc, block } of dumps.flatMap(dexClasses)) {   // Deskriptor nur aus der Kopfzeile (Runde 2 B1)
+      if (desc.startsWith('Lcom/capacitorjs/plugins/share/')) shareDex += block;
+      if (desc === 'Lorg/alieninvestor/ausgaben/MainActivity;') mainDex += block;
+      if (/^Lorg\/alieninvestor\/ausgaben\/BiometricPlugin[;$]/.test(desc)) bioDex += block;
+      if (/ExternalSyntheticApiModelOutline[0-9]*;$/.test(desc)) outl.set(desc, (outl.get(desc) || '') + block);
+    }
     if (!/Class descriptor\s*:\s*'Lcom\/capacitorjs\/plugins\/share\/SharePlugin;'/.test(shareDex)) problems.push('SharePlugin nicht im Bytecode');
     const bad = shareDex.match(/Superclass\s*:\s*'Landroid\/content\/BroadcastReceiver;'|Landroid\/content\/BroadcastReceiver;Landroid\/content\/IntentFilter;|android\.intent\.extra\.CHOSEN_COMPONENT|;\.registerReceiver|PendingIntent;\.getBroadcast|getIntentSender/);
     if (bad) problems.push(`Share-Plugin enthält noch Receiver/Rückruf (${bad[0]})`);
@@ -365,9 +520,13 @@ if (process.argv[2] === '--check-apk') {
 
     problems.push(...fileProviderProblems(apk, `${bt}/aapt2`));
     problems.push(...manifestProblems(apk, `${bt}/aapt2`));
-    problems.push(...assetProblems(apk));
-    const dexSha = appDexSha(allDex);
-    if (dexSha !== APP_DEX_SHA) problems.push(`Bytecode der App-Klassen ≠ Pin (${dexSha}; nach einem Review mit --print-dexpin neu setzen)`);
+    problems.push(...assetProblems(zip));
+    const dexSha = appDexSha(dumps);
+    if (dexSha !== APP_DEX_SHA) problems.push(`Bytecode der App-Klassen ≠ Pin (${dexSha}; nach einem Review mit --print-pins neu setzen)`);
+    const ent = entriesSha(entryLines(zip));
+    if (ent !== ENTRIES_SHA) problems.push(`Einträge außerhalb von assets/public/ ≠ Pin (${ent}; Review: --print-pins <apk> > apk/apk-pins.txt, git diff)`);
+    const manSha = sha(manifestMasked(apk, `${bt}/aapt2`));
+    if (manSha !== MANIFEST_SHA) problems.push(`Manifest ≠ Pin (${manSha}; Komponenten, Initializer, Fabrik, Attribut-IDs …; Review mit --print-pins)`);
   } catch (e) {
     console.error(`FEHLER: APK-Prüfung nicht durchführbar (${e.message.split('\n')[0]}) — abgebrochen.`);
     process.exit(1);
@@ -377,7 +536,7 @@ if (process.argv[2] === '--check-apk') {
     try { unlinkSync(apk); } catch (e) {}
     process.exit(1);
   }
-  console.log(`APK geprüft (${apk}): Berechtigungen ${perms.join(', ') || 'keine'}; allowBackup=false; nicht debuggable, genau MainActivity als Launcher, dataExtractionRules „nichts sichern“; Konfiguration und Plugin-Liste exakt; Bytecode der App-Klassen = Pin; MainActivity mit FLAG_SECURE + Autofill-Hebeln + Plugin-Registrierung + Wegzeit; BiometricPlugin; Share ohne Receiver/Rückruf; DisableDeploy gesetzt; FileProvider nur Documents/ + Cache; Signatur v1 + v2 ohne Zusatzblock.`);
+  console.log(`APK geprüft (${apk}): Berechtigungen ${perms.join(', ') || 'keine'}; allowBackup=false; nicht debuggable, genau MainActivity als Launcher, dataExtractionRules „nichts sichern“; Konfiguration und Plugin-Liste exakt; Bytecode der App-Klassen = Pin; Einträge außerhalb von assets/public/ und Manifest = Pin; MainActivity mit FLAG_SECURE + Autofill-Hebeln + Plugin-Registrierung + Wegzeit; BiometricPlugin; Share ohne Receiver/Rückruf; DisableDeploy gesetzt; FileProvider nur Documents/ + Cache; Signatur v1 + v2 ohne Zusatzblock.`);
   process.exit(0);
 }
 
@@ -394,7 +553,7 @@ m = m.replace(INTERNET_RE, '');
 const XML_DIR = 'android/app/src/main/res/xml';
 if (!existsSync(XML_DIR)) mkdirSync(XML_DIR, { recursive: true });
 writeFileSync(XML_DIR + '/data_extraction_rules.xml', RULES_XML);
-if (!/android:dataExtractionRules=/.test(m)) m = m.replace(/<application\b/, '<application android:dataExtractionRules="@xml/data_extraction_rules"');
+if (!/android:dataExtractionRules=/.test(noComments(m))) m = m.replace(/<application\b/, '<application android:dataExtractionRules="@xml/data_extraction_rules"');
 if (readFileSync(XML_DIR + '/data_extraction_rules.xml', 'utf8') !== RULES_XML || !/android:dataExtractionRules="@xml\/data_extraction_rules"/.test(m)) {
   console.error('FEHLER: Datensicherungs-Regeln nicht gesetzt — Build abgebrochen!'); process.exit(1);
 }

@@ -26,7 +26,9 @@ Version 2.0 oder neuer;** Version 1.13 meldet bei ihnen „neuere Version“.
 - **Internes Sicherheits-Audit vor dem Release** (samt zweiter Meinung durch andere Modelle): u. a. bleibt das Master-Passwort immer
   benutzbar, auch wenn ein Fingerabdruck-Dialog hängen bleibt; die Fehlversuchs-Bremse kann den Zugang nach einer Uhrverstellung nicht
   mehr dauerhaft sperren; die App ist auch von der Geräteübertragung des Systems ausgenommen; die Felder für den Passwortwechsel werden
-  nach einem Fehlversuch und beim Wechsel in den Hintergrund geleert; strengere Prüfung der fertigen APK beim Bauen.
+  nach einem Fehlversuch und beim Wechsel in den Hintergrund geleert; geht die App während der Neu-Einrichtung des Fingerabdrucks nach
+  einem Neustart kurz in den Hintergrund, schaltet sich der Fingerabdruck nicht mehr ab; deutlich strengere Prüfung der fertigen APK
+  beim Bauen (sie liest die APK jetzt selbst wie Android und vergleicht jede Datei mit dem geprüften Stand).
 
 ## v1.13 — 2026-12-05
 

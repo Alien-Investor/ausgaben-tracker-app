@@ -1234,7 +1234,8 @@ async function saveRestore() {
       if (gen === restoreGen && e.message !== 'err.cancelled' && e.message !== 'err.locked') errEl.textContent = tErr(e);
       if (gen === restoreGen) { $('restore-pass').value = ''; maskPasswordFields(); }   // Fehlversuch: Eingabe nie stehen lassen (R2 A2) — nur die eigene, nie die einer neueren Wahl (R3 L3)
     } finally { btn.disabled = false; }
-  } finally { authBusy = false; /(?:)/.exec(''); }   // RegExp-Statics: sanitizeVault lief schon, auch bei Abbrechen (run-3, Hinweis)
+  } finally { authBusy = false; renderBioGate(); /(?:)/.exec(''); }   // RegExp-Statics: sanitizeVault lief schon, auch bei Abbrechen (run-3, Hinweis);
+  // renderBioGate: ein Fingerabdruck-Ergebnis während des Wiederherstellens rendert den Knopf mit authBusy gesperrt (Runde 2 Fingerabdruck #3)
 }
 // preventDefault (Release-Audit R2 A1): ohne ihn landete der keypress auf dem eben fokussierten „Abbrechen“ der neuen Rückfrage und brach sie ab
 $('restore-pass').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveRestore(); } });
@@ -1274,27 +1275,27 @@ function updateThemeSeg() {
 // Seit v2.0 rotiert der Wechsel den Datenschlüssel (local-api.js); ein Fingerabdruck-Slot passt danach nicht mehr und wird abgeschaltet.
 // Nicht parallel zum Aktivieren des Fingerabdrucks (Tresor/Pass Audit run-3 #5), bioGen++ lässt einen laufenden enroll verfallen.
 async function saveChangePass() {
-  if (saveChangePass._busy) return;
-  if (bioEnable._busy) { showToast(I18N.t('bio.busy'), true); return; }
+  // Audit run-3 #8 + Runde 2 F1: alle drei Werte lesen und die Felder SOFORT leeren — in jedem Zweig und vor der Ableitung (wie doUnlock);
+  // das aktuelle Master-Passwort stünde sonst während der Ableitung bzw. nach einem frühen Abbruch lesbar im Feld
   const oldPw = $('pass-old').value;
   const n1 = $('pass-new1').value;
   const n2 = $('pass-new2').value;
-  if (!oldPw) { showToast(I18N.t('err.wrongCurrentPass'), true); return; }   // leer: nichts ableiten (run-3, Hinweis)
-  // auch hier nichts stehen lassen (Audit run-3 #8, Phase 6): das aktuelle Master-Passwort stünde sonst bis zum Verstecken lesbar im Feld
-  if (n1 !== n2) { ['pass-old', 'pass-new1', 'pass-new2'].forEach(id => { $(id).value = ''; }); maskPasswordFields(); showToast(I18N.t('toast.passMismatch'), true); return; }
+  ['pass-old', 'pass-new1', 'pass-new2'].forEach(id => { $(id).value = ''; }); maskPasswordFields();
+  if (saveChangePass._busy) return;
+  if (bioEnable._busy) { showToast(I18N.t('bio.busy'), true); return; }
+  if (!oldPw) { showToast(I18N.t('err.required'), true); return; }   // leer: nichts ableiten (run-3, Hinweis)
+  if (n1 !== n2) { showToast(I18N.t('toast.passMismatch'), true); return; }
   const btn = $('btn-pass-save');
   btn.disabled = true; saveChangePass._busy = true;
   try {
     await window.LocalDB.changePassword(oldPw, n1);
     const hadBio = bioArmed || !!bioBlob() || bioMarker(); if (hadBio) bioDrop(true); bioGen++;   // neuer DEK/Salt: alter Slot passt nicht mehr
-    ['pass-old', 'pass-new1', 'pass-new2'].forEach(id => { $(id).value = ''; });
-    showToast(I18N.t(hadBio ? 'toast.passChangedBio' : 'toast.passChanged'), false, hadBio ? { ms: 6000 } : undefined);
+    showToast(I18N.t(hadBio ? 'toast.passChangedBio' : 'toast.passChanged'), false, hadBio ? { ms: 6000 } : undefined);   // Felder oben schon geleert
     if (unlocked()) renderBio();
   } catch (e) {
     // Audit run-3 #7/#8: nie still scheitern, solange die App offen ist; Felder nie stehen lassen (das aktuelle Master-Passwort stand sonst nach
     // „zu kurz“ geprüft im Feld, über das Verstecken hinweg, per Auge lesbar)
     if (e.message !== 'err.locked') showToast(tErr(e), true); else if (unlocked()) showToast(I18N.t('err.passNotChanged'), true);
-    ['pass-old', 'pass-new1', 'pass-new2'].forEach(id => { $(id).value = ''; }); maskPasswordFields();
   }
   finally { btn.disabled = false; saveChangePass._busy = false; /(?:)/.exec(''); }
 }
@@ -1525,6 +1526,9 @@ function bioAlertOk() { setBioAlert(false); }
 function renderBioAlert() { const d = $('bio-alert-dash'); if (d) d.classList.toggle('hidden', !(unlocked() && bioAlert())); }
 // bioCall = Token des laufenden BIO.unlock (Audit run-3 #1): verfällt beim Verstecken und Sperren; authBusy nimmt doBio erst NACH dem Dialog (nur fürs Auspacken)
 let bioCall = null;
+// zählt jedes Verstecken der App (visibilitychange): ein Abbruch, während die App weg war, ist eine Unterbrechung (System, Lebenszyklus-Riegel
+// im Plugin), keine bewusste Ablehnung (Release-Audit Runde 2, Fingerabdruck #1)
+let hideSeq = 0;
 function renderBioGate() { const b = $('bio-btn'); if (b) { b.classList.toggle('hidden', !bioArmed || bioHold()); b.disabled = authBusy || !!bioCall; } }   // Riegel: Knopf verborgen
 function bioErr(t) { const e = $('bio-err'); if (!e) return; e.textContent = t || ''; e.classList.toggle('hidden', !t); }
 // Slot verwerfen: JS-Blob + Marker immer, Keystore-Teil auf Wunsch (bei ungültigem Schlüssel hat das Plugin ihn schon selbst gelöscht).
@@ -1560,7 +1564,8 @@ async function bioProbe(auto) {
 // Slot (neu) bewaffnen: braucht einen EXTRAHIERBAREN DEK-Handle (WebCrypto-Objekt, nie Rohbytes), der danach fallen gelassen wird; wrap (ct + iv)
 // und KDF-Kopf binden den Slot an den Passwort-Slot der Datei. keep = „auch nach Neustart“: nur beim bewussten Aktivieren wählbar, nie beim Rearm.
 async function bioArm(dekX, kdf, wrap, rearm, keep) {
-  const gen = bioGen, secret = AC.rand(32), wantKeep = !!keep && !rearm;
+  // schon versteckt beim Start (Ableitung endete im Hintergrund): jede Antwort gilt als Unterbrechung (Runde 3, Prüfer L1)
+  const gen = bioGen, hs = document.hidden ? -1 : hideSeq, secret = AC.rand(32), wantKeep = !!keep && !rearm;
   try {
     const key = await AC.bioKey(secret); const blob = await AC.wrapDek(dekX, key, kdf, 'bio'); const ser = AC.serializeBioBlob(blob, wrap, kdf);
     // rearm:true → das Plugin richtet nur mit gültigem Kanarien-Schlüssel neu ein (sonst 'invalidated', Tresor Audit run-5 #1)
@@ -1571,8 +1576,17 @@ async function bioArm(dekX, kdf, wrap, rearm, keep) {
     return true;
   } catch (e) {
     const c = e && e.message;
-    // Keystore vorübergehend nicht bereit: Neu-Einrichtung beim nächsten Entsperren erneut versuchen — Kanarie und Marker bleiben (Tresor Kurz-Review C)
-    if (rearm && c === 'unavailable') { bioArmed = false; setBioMarker(true); bioNeedsRearm = true; showToast(I18N.t('bio.naNow'), true); return false; }
+    // Keystore vorübergehend nicht bereit ODER unterbrochen (App zwischendurch versteckt: Systemabbruch bzw. Plugin-Riegel nach onStop):
+    // Neu-Einrichtung beim nächsten Entsperren erneut versuchen — Kanarie und Marker bleiben (Tresor Kurz-Review C; Runde 2 Fingerabdruck #1).
+    // Nur ein bewusstes „Abbrechen“ bei sichtbarer App schaltet ab. NICHT 'error': das Plugin meldet es auch nach wipeAll() (Schlüssel-Anlage
+    // gescheitert, Kanarie weg) — ein behaltener Marker führte beim nächsten Passwort zu einem FALSCHEN Fremdfinger-Alarm (Runde 3, H3).
+    const interrupted = c === 'cancel' && (hideSeq !== hs || document.hidden);
+    if (rearm && (c === 'unavailable' || interrupted)) {
+      // inzwischen gesperrt, deaktiviert, Passwort gewechselt oder wiederhergestellt: nichts wiederbeleben — der Marker bleibt, wie die
+      // Gegenseite ihn gesetzt hat (Runde 2 Fingerabdruck #2: sonst kam er nach „Deaktivieren“ zurück, später mit falscher Fremdfinger-Warnung)
+      if (gen !== bioGen || !unlocked()) return false;
+      bioArmed = false; setBioMarker(true); bioNeedsRearm = true; if (c === 'unavailable') showToast(I18N.t('bio.naNow'), true); return false;
+    }
     bioDrop(true); if (c === 'invalidated') setBioAlert(true);
     showToast(I18N.t(c === 'invalidated' ? 'bio.rearmRefused' : c === 'cancel' ? 'bio.cancelled' : c === 'lockout' ? 'bio.lockout' : 'bio.failed'), true, c === 'invalidated' ? { ms: 8000 } : undefined);
     return false;
@@ -1605,6 +1619,11 @@ async function doBio() {
   } catch (e) {
     const c = e && e.message;
     if (c === 'err.locked' || gen !== bioGen) return;                    // zwischendurch gesperrt oder anders entsperrt
+    // Antwort eines verfallenen Aufrufs (Token beim Verstecken/Sperren verworfen): nur die Antworten verwerfen, die nativ NICHTS ändern
+    // (cancel, lockout, error — Runde 2 Fingerabdruck #4). invalidated/reboot/none/tampered immer verarbeiten: das Plugin hat Slot bzw.
+    // Kanarie schon gelöscht, der nächste Aufruf sähe nur noch 'none' — die Warnung „neuer Fingerabdruck“ bzw. der Neustart-Marker gingen
+    // sonst verloren (Runde 3, Prüfer M1: Regression aus Runde 2)
+    if (!mine && bioCall !== tok && (c === 'cancel' || c === 'lockout' || c === 'error')) return;
     if (c === 'cancel') return;
     if (c === 'lockout') { errEl.textContent = I18N.t('bio.lockout'); return; }
     if (c === 'bio.wrapMismatch') { bioArmed = false; bioMismatch = true; renderBioGate(); bioMsg('bio.wrapMismatch'); return; }
@@ -1628,7 +1647,7 @@ async function bioEnable() {
   try {
     let av; try { av = await BIO.available(); } catch (_) { av = { ok: false, reason: 'error' }; }
     if (!av || !av.ok) { bioErr(I18N.t(av && av.reason === 'noneEnrolled' ? 'bio.naEnrolled' : (av && (av.reason === 'noHardware' || av.reason === 'noStrong')) ? 'bio.naHardware' : 'bio.naNow')); return; }
-    const pass = $('bio-pass').value; if (!pass) { bioErr(I18N.t('err.wrongCurrentPass')); return; }
+    const pass = $('bio-pass').value; if (!pass) { bioErr(I18N.t('err.required')); return; }
     $('bio-pass').value = '';
     let m; try { m = await window.LocalDB.bioMaterial(pass); } catch (e) { if (e.message !== 'err.locked') bioErr(tErr(e)); return; }
     if (!unlocked()) return;
@@ -1924,7 +1943,7 @@ document.addEventListener('visibilitychange', () => {
   // Sperrfelder und das Backup-Passwort nie über eine Abwesenheit retten (F1, Release-Audit R2 A2: das Backup-Passwort ist oft ein altes
   // Master-Passwort). saveRestore hat das Passwort vor seiner Ableitung schon gelesen; der Datei-Picker versteckt die App vor dem Modal.
   // Ein offener Fingerabdruck-Dialog überlebt den Hintergrund nie (das System bricht ab; androidx 1.1.0 zeigt nach onStop gar keinen): Token verwerfen (run-3 #1)
-  if (document.hidden) { hiddenAt = now; hideStart = now; clearGateInputs(); $('restore-pass').value = ''; if (bioCall) { bioCall = null; renderBioGate(); } return; }
+  if (document.hidden) { hideSeq++; hiddenAt = now; hideStart = now; clearGateInputs(); $('restore-pass').value = ''; if (bioCall) { bioCall = null; renderBioGate(); } return; }
   if (hideStart) { const d = now - hideStart; hiddenTotal += d < 0 ? 1e9 : d; hideStart = 0; }   // Uhr zurück = unbekannt = lang
   const away = hiddenAt ? now - hiddenAt : 0; hiddenAt = 0;
   if (!window.LocalDB.isUnlocked()) {
